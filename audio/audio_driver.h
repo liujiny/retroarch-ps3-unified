@@ -313,6 +313,9 @@ extern audio_driver_t audio_coreaudio;
 extern audio_driver_t audio_coreaudio3;
 extern audio_driver_t audio_xenon360;
 extern audio_driver_t audio_ps3;
+#ifdef PS3_AUDIO_RECOVERY_PACING
+bool ps3_audio_needs_refill(void *data);
+#endif
 extern audio_driver_t audio_gx;
 extern audio_driver_t audio_ax;
 extern audio_driver_t audio_psp;

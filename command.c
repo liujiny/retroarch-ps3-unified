@@ -1586,6 +1586,11 @@ void command_event_save_current_config(enum override_type type)
 }
 #endif
 
+#ifdef PS3_CV1K_STREAM_STATES
+extern int ps3_direct_stream_save(const char *path);
+extern int ps3_direct_stream_load(const char *path);
+#endif
+
 bool command_event_main_state(unsigned cmd)
 {
    retro_ctx_size_info_t info;
@@ -1624,7 +1629,18 @@ bool command_event_main_state(unsigned cmd)
                      settings->bools.frame_time_counter_reset_after_save_state;
 
                if (cmd == CMD_EVENT_SAVE_STATE)
+               {
+#ifdef PS3_CV1K_STREAM_STATES
+                  ret = state_path[0] && ps3_direct_stream_save(state_path);
+                  if (!ret)
+                  {
+                     strlcpy(msg, "Could not write save state", sizeof(msg));
+                     break;
+                  }
+#else
                   content_save_state(state_path, true, false);
+#endif
+               }
                else
                   content_save_state_to_ram();
 
@@ -1647,7 +1663,11 @@ bool command_event_main_state(unsigned cmd)
             {
                bool res = false;
                if (cmd == CMD_EVENT_LOAD_STATE)
+#ifdef PS3_CV1K_STREAM_STATES
+                  res = state_path[0] && ps3_direct_stream_load(state_path);
+#else
                   res = content_load_state(state_path, false, false);
+#endif
                else
                   res = content_load_state_from_ram();
 

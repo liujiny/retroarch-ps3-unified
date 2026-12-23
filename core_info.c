@@ -3124,6 +3124,11 @@ bool core_info_hw_api_supported(core_info_t *info)
 
 bool core_info_current_supports_savestate(void)
 {
+#ifdef PS3_CV1K_STREAM_STATES
+   /* This single-core build links FBNeo and its streaming state backend.
+    * Menu metadata may be rebuilt when returning from the quick menu. */
+   return !retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL);
+#endif
    core_info_state_t *p_coreinfo = &core_info_st;
 
    /* If no core is currently loaded, assume

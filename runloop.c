@@ -7779,6 +7779,19 @@ end:
                   1.0f);
    }
 
+#ifdef PS3_AUDIO_RECOVERY_PACING
+   /* Let outstanding audio catch up after a burst of slow guest frames. */
+   if (runloop_st->frame_limit_minimum_time && !core_paused &&
+       !runloop_st->fastmotion && !runloop_st->slowmotion && audio_sync &&
+       audio_st->active && audio_st->current_audio == &audio_ps3 &&
+       audio_st->context_audio_data &&
+       ps3_audio_needs_refill(audio_st->context_audio_data))
+   {
+      runloop_st->frame_limit_last_time = cpu_features_get_time_usec();
+      return 0;
+   }
+#endif
+
    /* if there's a fast forward limit, inject sleeps to keep from going too fast. */
    if (runloop_st->frame_limit_minimum_time)
    {
