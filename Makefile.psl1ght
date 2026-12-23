@@ -37,9 +37,12 @@ else
    LIBS := -lretro_psl1ght
 endif
 
-MACHDEP := -D__PSL1GHT__ -D__PS3__ -mcpu=cell
+MACHDEP := -D__PSL1GHT__ -D__PS3__ -mcpu=cell -mno-sum-in-toc -fno-data-sections -fno-merge-constants
+DEFINES += -DRARCH_SINC_OBJECT
 CFLAGS += -Wall $(DEFINES) $(MACHDEP) $(INCLUDE)
-LDFLAGS := $(MACHDEP)
+# --no-toc-sort: the linker's TOC sorting can leave a group a few bytes over
+# 64 KiB for large cores (full FBNeo); unsorted, the groups split cleanly.
+LDFLAGS := $(MACHDEP) -Wl,--no-toc-sort
 LIBS += -lrt -laudio -lrsx -lgcm_sys -lnet -lio -lsysutil -lsysmodule -lm -llv2 -lnet -lnetctl -lsysfs -lcamera -lgem -lspurs
 
 # system platform
@@ -71,7 +74,9 @@ LIBCO_OBJ = libretro-common/libco/ps3.o
 
 # memmap.o is not listed here: griffin.c includes memmap.c, so
 # building it separately as well would define every symbol twice.
-OBJ = $(SHADER_OBJS) $(LIBCO_OBJ) griffin/griffin.o
+OBJ = $(SHADER_OBJS) $(LIBCO_OBJ) \
+      libretro-common/audio/resampler/drivers/sinc_resampler.o \
+      griffin/griffin.o
 
 ifeq ($(HAVE_LOGGER), 1)
 CFLAGS		+= -DHAVE_LOGGER
@@ -127,7 +132,7 @@ ifeq ($(DEBUG), 1)
    CFLAGS += -O0 -g
 else
    CFLAGS += -O3 -g
-   CXXFLAGS += -03 -g
+   CXXFLAGS += -O3 -g
 endif
 
 ifneq ($(V),1)

@@ -91,7 +91,9 @@ typedef struct
    float offset[4];
 } rsx_viewport_t;
 
-typedef struct __attribute__((aligned(128)))
+/* Packed: vertex arrays already get 128-byte base alignment from rsxMemalign;
+ * dropping per-vertex 128B padding cuts vertex VRAM usage by 75%. */
+typedef struct
 {
    float x, y;
    float u, v;
@@ -202,6 +204,10 @@ typedef struct
    u32 depth_offset;
 
    bool menu_frame_enable;
+   /* The menu's scissor rectangle (top-down), kept so that text, which
+    * moves the viewport, can put it back */
+   bool menu_scissor_on;
+   unsigned menu_scissor[4];
    bool rgb32;
    bool vsync;
    bool smooth;
@@ -279,6 +285,8 @@ typedef struct
    u32 col_offset;
 } rsx_font_t;
 
+static void rsx_wait_rsx_idle(gcmContextData *context);
+
 static const float rsx_vertexes[8] = {
    0, 0,
    1, 0,
@@ -353,22 +361,41 @@ static void gfx_display_rsx_draw(gfx_display_ctx_draw_t *draw,
    if (!draw->texture)
       return;
 
-   vp.x                     = fabs(draw->x);
-   vp.y                     = fabs(rsx->height - draw->y - draw->height);
-   vp.w                     = MIN(draw->width, rsx->width);
-   vp.h                     = MIN(draw->height, rsx->height);
-   vp.min                   = 0.0f;
-   vp.max                   = 1.0f;
-   vp.scale[0]              = vp.w *  0.5f;
-   vp.scale[1]              = vp.h * -0.5f;
-   vp.scale[2]              = (vp.max - vp.min) * 0.5f;
-   vp.scale[3]              = 0.0f;
-   vp.offset[0]             = vp.x + vp.w * 0.5f;
-   vp.offset[1]             = vp.y + vp.h * 0.5f;
-   vp.offset[2]             = (vp.max + vp.min) * 0.5f;
-   vp.offset[3]             = 0.0f;
+   {
+      /* The element's own rectangle, top-down: past the screen's edge it
+       * goes negative or beyond the size, where the viewport's transform
+       * (scale, offset) keeps it, and only the viewport's clip rectangle
+       * is held to the screen. Mirroring it back with fabs() drew menu
+       * entries scrolled past the top back over the screen. */
+      int x = (int)draw->x;
+      int y = (int)rsx->height - (int)draw->y - (int)draw->height;
+      int w = (int)draw->width;
+      int h = (int)draw->height;
+      int cx0, cy0, cx1, cy1;
 
-   rsxSetViewport(rsx->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
+      if (     w <= 0 || h <= 0
+            || x >= (int)rsx->width || y >= (int)rsx->height
+            || x + w <= 0 || y + h <= 0)
+         return;
+      cx0 = MAX(x, 0);
+      cy0 = MAX(y, 0);
+      cx1 = MIN(x + w, (int)rsx->width);
+      cy1 = MIN(y + h, (int)rsx->height);
+
+      vp.min                = 0.0f;
+      vp.max                = 1.0f;
+      vp.scale[0]           = w *  0.5f;
+      vp.scale[1]           = h * -0.5f;
+      vp.scale[2]           = (vp.max - vp.min) * 0.5f;
+      vp.scale[3]           = 0.0f;
+      vp.offset[0]          = x + w * 0.5f;
+      vp.offset[1]          = y + h * 0.5f;
+      vp.offset[2]          = (vp.max + vp.min) * 0.5f;
+      vp.offset[3]          = 0.0f;
+
+      rsxSetViewport(rsx->context, cx0, cy0, cx1 - cx0, cy1 - cy0,
+            vp.min, vp.max, vp.scale, vp.offset);
+   }
 
    rsxInvalidateTextureCache(rsx->context, GCM_INVALIDATE_TEXTURE);
    rsxLoadTexture(rsx->context, rsx->tex_unit[RSX_SHADER_STOCK_BLEND]->index, &texture->tex);
@@ -443,7 +470,17 @@ static void gfx_display_rsx_scissor_begin(void *data,
       unsigned width, unsigned height)
 {
    rsx_t *rsx = (rsx_t *)data;
-   rsxSetScissor(rsx->context, x, video_height - y - height, width, height);
+   /* @y counts from the top, as the surface does (the draw flips the
+    * menu's bottom-up positions the same way) */
+   (void)video_width;
+   (void)video_height;
+   rsx->menu_scissor_on = true;
+   rsx->menu_scissor[0] = (unsigned)MAX(x, 0);
+   rsx->menu_scissor[1] = (unsigned)MAX(y, 0);
+   rsx->menu_scissor[2] = width;
+   rsx->menu_scissor[3] = height;
+   rsxSetScissor(rsx->context, rsx->menu_scissor[0],
+         rsx->menu_scissor[1], width, height);
 }
 
 static void gfx_display_rsx_scissor_end(
@@ -452,7 +489,23 @@ static void gfx_display_rsx_scissor_end(
       unsigned video_height)
 {
    rsx_t *rsx = (rsx_t *)data;
+   rsx->menu_scissor_on = false;
    rsxSetScissor(rsx->context, 0, 0, video_width, video_height);
+}
+
+/* rsx_set_viewport leaves the scissor on the game's viewport. Text and
+ * menu drawing must not inherit that: with a 4:3 game loaded it cut the
+ * menu drawn after a line of text to the middle of the screen, and text
+ * ignored the menu's own clipping. Back to the menu's scissor, or the
+ * whole screen. */
+static void rsx_menu_scissor_restore(rsx_t *rsx)
+{
+   if (rsx->menu_scissor_on)
+      rsxSetScissor(rsx->context, rsx->menu_scissor[0],
+            rsx->menu_scissor[1], rsx->menu_scissor[2],
+            rsx->menu_scissor[3]);
+   else
+      rsxSetScissor(rsx->context, 0, 0, rsx->width, rsx->height);
 }
 
 static void gfx_display_rsx_blend_begin(void *data)
@@ -507,13 +560,12 @@ static void rsx_font_free(void *data,
 
    /* Drain the RSX command queue before freeing font memory.
     * gcmSetWaitFlip only waits for the page flip, not for all
-    * draw commands to complete.  rsxFinish ensures the GPU is
-    * fully idle so the font texture and vertex buffer can be
-    * safely freed.
+    * draw commands to complete.  rsx_wait_rsx_idle uses a unique
+    * label serial so repeated calls wait until the GPU is idle.
     *
     * Previously #if 0'd out, leaking font RSX memory on every
     * font scale change or context reset. */
-   rsxFinish(font->rsx->context, 0);
+   rsx_wait_rsx_idle(font->rsx->context);
 
    if (font->texture.data)
       rsxFree(font->texture.data);
@@ -755,6 +807,7 @@ static void rsx_font_render_line(rsx_t *rsx,
       float inv_tex_size_y,
       float inv_win_width,
       float inv_win_height,
+      unsigned vp_height,
       unsigned text_align)
 {
    int i;
@@ -766,7 +819,7 @@ static void rsx_font_render_line(rsx_t *rsx,
    int n;
    const char* msg_end  = msg + msg_len;
    int x                = pre_x;
-   int y                = roundf(pos_y * rsx->vp.height);
+   int y                = roundf(pos_y * vp_height);
    int delta_x          = 0;
    int delta_y          = 0;
 
@@ -858,19 +911,19 @@ static void rsx_font_render_line(rsx_t *rsx,
 static void rsx_font_render_message(rsx_t *rsx,
       rsx_font_t *font, const char *msg, float scale,
       const float color[4], float pos_x, float pos_y,
-      unsigned text_align)
+      unsigned text_align, unsigned vp_width, unsigned vp_height)
 {
    float line_height;
    struct font_line_metrics *line_metrics = NULL;
    const struct font_glyph* glyph_q       = font->font_driver->get_glyph(font->font_data, '?');
    int lines                              = 0;
-   int x                                  = roundf(pos_x * rsx->vp.width);
+   int x                                  = roundf(pos_x * vp_width);
    float inv_tex_size_x                   = 1.0f / font->tex_width;
    float inv_tex_size_y                   = 1.0f / font->tex_height;
-   float inv_win_width                    = 1.0f / rsx->vp.width;
-   float inv_win_height                   = 1.0f / rsx->vp.height;
+   float inv_win_width                    = 1.0f / vp_width;
+   float inv_win_height                   = 1.0f / vp_height;
    font->font_driver->get_line_metrics(font->font_data, &line_metrics);
-   line_height = line_metrics->height * scale / rsx->vp.height;
+   line_height = line_metrics->height * scale / vp_height;
    for (;;)
    {
       const char *delim = msg;
@@ -886,6 +939,7 @@ static void rsx_font_render_message(rsx_t *rsx,
             inv_tex_size_y,
             inv_win_width,
             inv_win_height,
+            vp_height,
             text_align);
       if (*delim == '\0')
          break;
@@ -900,6 +954,7 @@ static void rsx_font_setup_viewport(
       bool full_screen)
 {
    rsx_set_viewport(rsx, width, height, full_screen, false);
+   rsx_menu_scissor_restore(rsx);
 
    rsxSetBlendEnable(rsx->context, GCM_TRUE);
    rsxSetBlendFunc(rsx->context, GCM_SRC_ALPHA,
@@ -919,7 +974,7 @@ static void rsx_font_render_msg(
 {
    float color[4];
    int drop_x, drop_y;
-   unsigned width, height;
+   unsigned width, height, vp_width, vp_height;
    float x, y, scale, drop_mod, drop_alpha;
    enum text_alignment text_align   = TEXT_ALIGN_LEFT;
    bool full_screen                 = false;
@@ -983,6 +1038,11 @@ static void rsx_font_render_msg(
    else
       rsx_font_setup_viewport(rsx, font, width, height, full_screen);
 
+   /* A block is laid out now and drawn later, in the viewport its flush
+    * sets: until then the game's may be the current one */
+   vp_width  = (font->block && full_screen) ? width  : rsx->vp.width;
+   vp_height = (font->block && full_screen) ? height : rsx->vp.height;
+
    if (     (msg && *msg)
          && font->font_data
          && font->font_driver)
@@ -997,12 +1057,13 @@ static void rsx_font_render_msg(
          color_dark[3] = color[3] * drop_alpha;
 
          rsx_font_render_message(rsx, font, msg, scale, color_dark,
-               x + scale * drop_x / rsx->vp.width, y +
-               scale * drop_y / rsx->vp.height, text_align);
+               x + scale * drop_x / vp_width, y +
+               scale * drop_y / vp_height, text_align,
+               vp_width, vp_height);
       }
 
       rsx_font_render_message(rsx, font, msg, scale, color,
-            x, y, text_align);
+            x, y, text_align, vp_width, vp_height);
    }
 
    if (!font->block)
@@ -1012,6 +1073,7 @@ static void rsx_font_render_msg(
             GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
       rsxSetBlendEnable(rsx->context, GCM_FALSE);
       rsx_set_viewport(rsx, width, height, false, true);
+      rsx_menu_scissor_restore(rsx);
    }
    rsx->font_vert_idx = 0;
 }
@@ -1038,11 +1100,13 @@ static void rsx_font_flush_block(unsigned width, unsigned height,
    rsx_font_setup_viewport(rsx, font, width, height, block->fullscreen);
    rsx_font_draw_vertices (rsx, font, (video_coords_t*)&block->carr.coords);
 
-   /* Restore viewport */
+   /* Restore viewport: use the game's viewport, as after a single message;
+    * left full screen, the next frame drew the game stretched */
    rsxTextureControl(rsx->context, font->tex_unit->index,
          GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
    rsxSetBlendEnable(rsx->context, GCM_FALSE);
-   rsx_set_viewport(rsx, width, height, block->fullscreen, true);
+   rsx_set_viewport(rsx, width, height, false, true);
+   rsx_menu_scissor_restore(rsx);
    font->rsx->font_vert_idx = 0;
 }
 
@@ -1268,28 +1332,21 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
 
 #define GCM_LABEL_INDEX		255
 
-static void rsx_wait_finish(gcmContextData *context, u32 sLabelVal)
-{
-  rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, sLabelVal);
-
-  rsxFlushBuffer(context);
-
-  while(*(vu32 *)gcmGetLabelAddress(GCM_LABEL_INDEX) != sLabelVal)
-    usleep(30);
-
-  sLabelVal++;
-}
-
+/* Wait until the RSX is past everything issued. Each wait uses a unique
+ * serial: with a constant value, the label left by the previous wait would
+ * end subsequent waits immediately while the RSX is still reading memory. */
 static void rsx_wait_rsx_idle(gcmContextData *context)
 {
-  u32 sLabelVal = 1;
-
-  rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, sLabelVal);
-  rsxSetWaitLabel(context, GCM_LABEL_INDEX, sLabelVal);
-
-  sLabelVal++;
-
-  rsx_wait_finish(context, sLabelVal);
+   static u32 serial;
+   volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
+   if (!serial)
+      *label = 0;
+   if (!++serial)
+      serial = 1;
+   rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, serial);
+   rsxFlushBuffer(context);
+   while (*label != serial)
+      usleep(30);
 }
 
 static void rsx_wait_flip(void)
@@ -1672,7 +1729,7 @@ static void rsx_unload_texture_internal(void *data, uintptr_t handle)
           * texture's RSX memory permanently.  On PS3 with 256MB
           * RAM, menu navigation would eventually exhaust memory. */
          if (rsx && rsx->context)
-            rsxFinish(rsx->context, 0);
+            rsx_wait_rsx_idle(rsx->context);
          rsxFree(texture->data);
       }
       free(texture);

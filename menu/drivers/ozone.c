@@ -5450,6 +5450,10 @@ static void ozone_refresh_horizontal_list(ozone_handle_t *ozone,
    ozone_init_horizontal_list(ozone, settings);
 
    ozone_context_reset_horizontal_list(ozone);
+
+   /* The header may have borrowed one of the icons just freed */
+   ozone->header_icon = 0;
+   ozone_set_header(ozone);
 }
 
 static void ozone_refresh_system_tabs_list(ozone_handle_t * ozone)
