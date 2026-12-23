@@ -1,0 +1,83 @@
+/*
+    crt-gdv-mini (PSL1GHT RSX rotation-aware 2-tap fast modern CRT)
+    Inspired by crt-guest-advanced / crt-gdv-mini by guest.r — GPLv2
+    - 2 hardware bilinear tex2D fetches (upper + lower scanline Gaussian beam)
+    - Linear-light brightness-adaptive beam widening (eliminates non-integer shimmer)
+    - Rotation-aware via output_size.z (1.0 when rotated 90/270 deg, e.g. CV1000)
+*/
+
+#define H_SHARP      0.72
+#define BEAM_DARK    9.2
+#define BEAM_BRIGHT  3.8
+#define BRIGHTBOOST  1.15
+#define MASK_STR     0.15
+#define GAMMA_OUT    (1.0 / 2.05)
+#define SCAN_CUTOFF  400.0
+
+void main
+(
+  uniform sampler2D texture,
+  uniform float4 texture_size,
+  uniform float4 output_size,
+  float2 texcoord : TEXCOORD0,
+  out float4 oColor : COLOR
+)
+{
+  float is_vert      = output_size.z;
+  float2 scr_uv      = (is_vert > 0.5) ? texcoord.yx     : texcoord.xy;
+  float2 scr_tex     = (is_vert > 0.5) ? texture_size.yx : texture_size.xy;
+  float2 inv_scr_tex = (is_vert > 0.5) ? texture_size.wz : texture_size.zw;
+
+  float2 p = scr_uv * scr_tex - 0.5;
+  float2 i = floor(p);
+  float2 f = p - i;
+
+  /* Sharp-bilinear X for clean horizontal pixel transitions */
+  float fx = lerp(f.x, f.x * f.x * (3.0 - 2.0 * f.x), H_SHARP);
+  float ux  = (i.x + fx + 0.5) * inv_scr_tex.x;
+  float uy0 = (i.y + 0.5)      * inv_scr_tex.y;
+  float uy1 = (i.y + 1.5)      * inv_scr_tex.y;
+
+  float2 uv0 = (is_vert > 0.5) ? float2(uy0, ux) : float2(ux, uy0);
+  float2 uv1 = (is_vert > 0.5) ? float2(uy1, ux) : float2(ux, uy1);
+
+  float3 c0 = tex2D(texture, uv0).rgb;
+  float3 c1 = tex2D(texture, uv1).rgb;
+
+  /* Decode to linear light */
+  float3 lin0 = c0 * c0;
+  float3 lin1 = c1 * c1;
+
+  float3 col;
+  if (scr_tex.y >= SCAN_CUTOFF)
+  {
+    col = lerp(lin0, lin1, f.y);
+  }
+  else
+  {
+    /* Brightness-adaptive Gaussian scanline integration (native RSX EX2) */
+    float l0 = max(lin0.r, max(lin0.g, lin0.b));
+    float l1 = max(lin1.r, max(lin1.g, lin1.b));
+    float s0 = lerp(BEAM_DARK, BEAM_BRIGHT, l0);
+    float s1 = lerp(BEAM_DARK, BEAM_BRIGHT, l1);
+    float d0 = f.y;
+    float d1 = 1.0 - f.y;
+    float w0 = exp2(-s0 * d0 * d0);
+    float w1 = exp2(-s1 * d1 * d1);
+    col = lin0 * w0 + lin1 * w1;
+  }
+
+  /* Subtle highlight halation preservation */
+  float3 avg_lin = lerp(lin0, lin1, f.y);
+  col = lerp(col, max(col, avg_lin * 0.85), 0.12);
+
+  /* Physical-screen-aligned subtle Trinitron MG aperture grille */
+  float mx = floor(scr_uv.x * output_size.x);
+  float odd = step(0.5, frac(mx * 0.5));
+  float m_hi = 1.0 + MASK_STR * 0.4;
+  float m_lo = 1.0 - MASK_STR;
+  float3 mask = (odd < 0.5) ? float3(m_hi, m_lo, m_hi) : float3(m_lo, m_hi, m_lo);
+
+  col = pow(max(col * mask, float3(0.0)), float3(GAMMA_OUT)) * BRIGHTBOOST;
+  oColor = float4(saturate(col), 1.0);
+}

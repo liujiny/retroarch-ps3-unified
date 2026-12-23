@@ -55,14 +55,18 @@
 #define RSX_MAX_BUFFERS 2
 #define RSX_MAX_MENU_BUFFERS 2
 #define RSX_MAX_TEXTURES 4
-#define RSX_MAX_SHADERS 3
+#define RSX_MAX_SHADERS 6
 #define RSX_MAX_VERTICES 256
 #define RSX_MAX_TEXTURE_VERTICES 8192 /* Cross-frame ring buffer for menu/UI quads */
 #define RSX_MAX_FONT_VERTICES 16380 /* 2730 * 6, triangle/glyph aligned per-font ring */
 
-#define RSX_SHADER_STOCK_BLEND (RSX_MAX_SHADERS - 1)
-#define RSX_SHADER_MENU        (RSX_MAX_SHADERS - 2)
 #define RSX_SHADER_CRT_EASYMODE 0
+#define RSX_SHADER_ZFAST_CRT    1
+#define RSX_SHADER_CRT_GDV_MINI 2
+#define RSX_SHADER_FAKELOTTES   3
+#define RSX_CRT_SHADER_COUNT    4
+#define RSX_SHADER_MENU         (RSX_MAX_SHADERS - 2)
+#define RSX_SHADER_STOCK_BLEND  (RSX_MAX_SHADERS - 1)
 
 /* Shader objects */
 extern const u8 modern_opaque_vpo_end[];
@@ -81,6 +85,9 @@ extern const u32 modern_alpha_blend_fpo_size;
 
 extern const u8 crt_easymode_vpo[];
 extern const u8 crt_easymode_fpo[];
+extern const u8 zfast_crt_fpo[];
+extern const u8 crt_gdv_mini_fpo[];
+extern const u8 fakelottes_fpo[];
 
 typedef struct
 {
@@ -162,10 +169,9 @@ typedef struct
    u32 col_offset[RSX_MAX_SHADERS];
    rsxProgramConst  *proj_matrix[RSX_MAX_SHADERS];
    rsxProgramConst  *bgcolor[RSX_MAX_SHADERS];
-   rsxProgramConst  *crt_texture_size;
-   rsxProgramConst  *crt_video_size;
-   rsxProgramConst  *crt_output_size;
-   bool crt_shader_active;
+   rsxProgramConst  *crt_texture_size[RSX_CRT_SHADER_COUNT];
+   rsxProgramConst  *crt_output_size[RSX_CRT_SHADER_COUNT];
+   int crt_shader_id; /* -1 = off, 0..RSX_CRT_SHADER_COUNT-1 = built-in CRT */
    float crt_tex_w, crt_tex_h, crt_out_w, crt_out_h;
    rsxProgramAttrib *pos_index[RSX_MAX_SHADERS];
    rsxProgramAttrib *col_index[RSX_MAX_SHADERS];
@@ -1599,27 +1605,38 @@ static void rsx_init_shader(rsx_t *rsx)
    rsx->tex_unit[RSX_SHADER_STOCK_BLEND]    = rsxFragmentProgramGetAttrib(rsx->fpo[RSX_SHADER_STOCK_BLEND], "texture");
    rsx->bgcolor[RSX_SHADER_STOCK_BLEND]     = rsxFragmentProgramGetConst(rsx->fpo[RSX_SHADER_STOCK_BLEND], "bgcolor");
 
-   rsx->vp_ucode[RSX_SHADER_CRT_EASYMODE]   = NULL;
-   rsx->fp_ucode[RSX_SHADER_CRT_EASYMODE]   = NULL;
-   rsx->vpo[RSX_SHADER_CRT_EASYMODE]        = (rsxVertexProgram *)crt_easymode_vpo;
-   rsx->fpo[RSX_SHADER_CRT_EASYMODE]        = (rsxFragmentProgram *)crt_easymode_fpo;
-   rsxVertexProgramGetUCode(rsx->vpo[RSX_SHADER_CRT_EASYMODE], &rsx->vp_ucode[RSX_SHADER_CRT_EASYMODE], &vpsize);
-   rsxFragmentProgramGetUCode(rsx->fpo[RSX_SHADER_CRT_EASYMODE], &rsx->fp_ucode[RSX_SHADER_CRT_EASYMODE], &fpsize);
-   rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE]  = (u32 *)rsxMemalign(64, fpsize);
-   if (rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE])
    {
-      memcpy(rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE], rsx->fp_ucode[RSX_SHADER_CRT_EASYMODE], fpsize);
-      rsxAddressToOffset(rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE], &rsx->fp_offset[RSX_SHADER_CRT_EASYMODE]);
+      static const u8 *crt_fpos[RSX_CRT_SHADER_COUNT] = {
+         crt_easymode_fpo,
+         zfast_crt_fpo,
+         crt_gdv_mini_fpo,
+         fakelottes_fpo
+      };
+      unsigned s;
+      for (s = 0; s < RSX_CRT_SHADER_COUNT; s++)
+      {
+         rsx->vp_ucode[s]    = NULL;
+         rsx->fp_ucode[s]    = NULL;
+         rsx->vpo[s]         = (rsxVertexProgram *)crt_easymode_vpo;
+         rsx->fpo[s]         = (rsxFragmentProgram *)crt_fpos[s];
+         rsxVertexProgramGetUCode(rsx->vpo[s], &rsx->vp_ucode[s], &vpsize);
+         rsxFragmentProgramGetUCode(rsx->fpo[s], &rsx->fp_ucode[s], &fpsize);
+         rsx->fp_buffer[s]   = (u32 *)rsxMemalign(64, fpsize);
+         if (rsx->fp_buffer[s])
+         {
+            memcpy(rsx->fp_buffer[s], rsx->fp_ucode[s], fpsize);
+            rsxAddressToOffset(rsx->fp_buffer[s], &rsx->fp_offset[s]);
+         }
+         rsx->proj_matrix[s]      = rsxVertexProgramGetConst(rsx->vpo[s], "modelViewProj");
+         rsx->pos_index[s]        = rsxVertexProgramGetAttrib(rsx->vpo[s], "position");
+         rsx->col_index[s]        = rsxVertexProgramGetAttrib(rsx->vpo[s], "color");
+         rsx->uv_index[s]         = rsxVertexProgramGetAttrib(rsx->vpo[s], "texcoord");
+         rsx->tex_unit[s]         = rsxFragmentProgramGetAttrib(rsx->fpo[s], "texture");
+         rsx->crt_texture_size[s] = rsxFragmentProgramGetConst(rsx->fpo[s], "texture_size");
+         rsx->crt_output_size[s]  = rsxFragmentProgramGetConst(rsx->fpo[s], "output_size");
+      }
+      rsx->crt_shader_id = -1;
    }
-   rsx->proj_matrix[RSX_SHADER_CRT_EASYMODE] = rsxVertexProgramGetConst(rsx->vpo[RSX_SHADER_CRT_EASYMODE], "modelViewProj");
-   rsx->pos_index[RSX_SHADER_CRT_EASYMODE]   = rsxVertexProgramGetAttrib(rsx->vpo[RSX_SHADER_CRT_EASYMODE], "position");
-   rsx->col_index[RSX_SHADER_CRT_EASYMODE]   = rsxVertexProgramGetAttrib(rsx->vpo[RSX_SHADER_CRT_EASYMODE], "color");
-   rsx->uv_index[RSX_SHADER_CRT_EASYMODE]    = rsxVertexProgramGetAttrib(rsx->vpo[RSX_SHADER_CRT_EASYMODE], "texcoord");
-   rsx->tex_unit[RSX_SHADER_CRT_EASYMODE]    = rsxFragmentProgramGetAttrib(rsx->fpo[RSX_SHADER_CRT_EASYMODE], "texture");
-   rsx->crt_texture_size = rsxFragmentProgramGetConst(rsx->fpo[RSX_SHADER_CRT_EASYMODE], "texture_size");
-   rsx->crt_video_size   = rsxFragmentProgramGetConst(rsx->fpo[RSX_SHADER_CRT_EASYMODE], "video_size");
-   rsx->crt_output_size  = rsxFragmentProgramGetConst(rsx->fpo[RSX_SHADER_CRT_EASYMODE], "output_size");
-   rsx->crt_shader_active = false;
 }
 
 static void* rsx_init(const video_info_t* video,
@@ -1976,12 +1993,31 @@ static void rsx_blit_buffer(
 }
 #endif
 
+static inline unsigned rsx_active_game_shader(const rsx_t *rsx)
+{
+   if (rsx->crt_shader_id >= 0 && rsx->crt_shader_id < RSX_CRT_SHADER_COUNT
+         && rsx->fp_buffer[rsx->crt_shader_id])
+      return (unsigned)rsx->crt_shader_id;
+   return RSX_SHADER_MENU;
+}
+
 static void rsx_set_texture(rsx_t* rsx, rsx_texture_t *texture)
 {
-   unsigned sid = (rsx->crt_shader_active && rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE])
-      ? RSX_SHADER_CRT_EASYMODE : RSX_SHADER_MENU;
-   u8 filter_min = (sid == RSX_SHADER_CRT_EASYMODE) ? GCM_TEXTURE_NEAREST : texture->min_filter;
-   u8 filter_mag = (sid == RSX_SHADER_CRT_EASYMODE) ? GCM_TEXTURE_NEAREST : texture->mag_filter;
+   unsigned sid  = rsx_active_game_shader(rsx);
+   u8 filter_min = texture->min_filter;
+   u8 filter_mag = texture->mag_filter;
+   if (sid == RSX_SHADER_CRT_EASYMODE)
+   {
+      filter_min = GCM_TEXTURE_NEAREST;
+      filter_mag = GCM_TEXTURE_NEAREST;
+   }
+   else if (sid < RSX_CRT_SHADER_COUNT)
+   {
+      /* zfast-crt, crt-gdv-mini and fakelottes use hardware bilinear filtering
+       * for Quilez sharp-bilinear and 2-tap Gaussian scanline sampling. */
+      filter_min = GCM_TEXTURE_LINEAR;
+      filter_mag = GCM_TEXTURE_LINEAR;
+   }
    rsxInvalidateTextureCache(rsx->context, GCM_INVALIDATE_TEXTURE);
    rsxLoadTexture(rsx->context, rsx->tex_unit[sid]->index, &texture->tex);
    rsxTextureControl(rsx->context, rsx->tex_unit[sid]->index, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
@@ -2079,8 +2115,7 @@ static void rsx_draw_vertices(rsx_t* rsx)
    vertices[3].b = 1.0f;
    vertices[3].a = 1.0f;
 
-   unsigned sid = (rsx->crt_shader_active && rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE])
-      ? RSX_SHADER_CRT_EASYMODE : RSX_SHADER_MENU;
+   unsigned sid = rsx_active_game_shader(rsx);
 
    rsxAddressToOffset(&vertices[0].x, &rsx->pos_offset[sid]);
    rsxAddressToOffset(&vertices[0].u, &rsx->uv_offset[sid]);
@@ -2096,16 +2131,17 @@ static void rsx_draw_vertices(rsx_t* rsx)
 
    rsxLoadVertexProgram(rsx->context, rsx->vpo[sid], rsx->vp_ucode[sid]);
    rsxSetVertexProgramParameter(rsx->context, rsx->vpo[sid], rsx->proj_matrix[sid], (float *)&rsx->mvp);
-   if (sid == RSX_SHADER_CRT_EASYMODE)
+   if (sid < RSX_CRT_SHADER_COUNT)
    {
-      float tex_sz[4] = { rsx->crt_tex_w, rsx->crt_tex_h, 0.0f, 0.0f };
-      float out_sz[4] = { rsx->crt_out_w, rsx->crt_out_h, 0.0f, 0.0f };
-      if (rsx->crt_texture_size)
-         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_texture_size, tex_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
-      if (rsx->crt_video_size)
-         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_video_size, tex_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
-      if (rsx->crt_output_size)
-         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_output_size, out_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
+      float inv_w     = (rsx->crt_tex_w > 0.0f) ? (1.0f / rsx->crt_tex_w) : 0.0f;
+      float inv_h     = (rsx->crt_tex_h > 0.0f) ? (1.0f / rsx->crt_tex_h) : 0.0f;
+      float is_vert   = (rsx->rotation == 90 || rsx->rotation == 270) ? 1.0f : 0.0f;
+      float tex_sz[4] = { rsx->crt_tex_w, rsx->crt_tex_h, inv_w, inv_h };
+      float out_sz[4] = { rsx->crt_out_w, rsx->crt_out_h, is_vert, 0.0f };
+      if (rsx->crt_texture_size[sid])
+         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_texture_size[sid], tex_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
+      if (rsx->crt_output_size[sid])
+         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_output_size[sid], out_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
    }
    rsxLoadFragmentProgramLocation(rsx->context, rsx->fpo[sid], rsx->fp_offset[sid], GCM_LOCATION_RSX);
 
@@ -2870,6 +2906,43 @@ static const video_poke_interface_t rsx_poke_interface = {
 static void rsx_get_poke_interface(void* data,
       const video_poke_interface_t** iface) { *iface = &rsx_poke_interface; }
 
+static bool rsx_str_contains_ci(const char *haystack, const char *needle)
+{
+   size_t i;
+   if (!haystack || !needle || !*needle)
+      return false;
+   for (; *haystack; haystack++)
+   {
+      for (i = 0; needle[i]; i++)
+      {
+         char a = haystack[i];
+         char b = needle[i];
+         if (!a)
+            return false;
+         if (a >= 'A' && a <= 'Z') a += ('a' - 'A');
+         if (b >= 'A' && b <= 'Z') b += ('a' - 'A');
+         if (a != b)
+            break;
+      }
+      if (!needle[i])
+         return true;
+   }
+   return false;
+}
+
+static int rsx_match_crt_shader_str(const char *s)
+{
+   if (rsx_str_contains_ci(s, "zfast"))
+      return RSX_SHADER_ZFAST_CRT;
+   if (rsx_str_contains_ci(s, "gdv") || rsx_str_contains_ci(s, "guest"))
+      return RSX_SHADER_CRT_GDV_MINI;
+   if (rsx_str_contains_ci(s, "lottes"))
+      return RSX_SHADER_FAKELOTTES;
+   if (rsx_str_contains_ci(s, "easymode"))
+      return RSX_SHADER_CRT_EASYMODE;
+   return -1;
+}
+
 static bool rsx_set_shader(void* data,
       enum rarch_shader_type type, const char* path)
 {
@@ -2878,12 +2951,33 @@ static bool rsx_set_shader(void* data,
       return false;
    if (type == RARCH_SHADER_NONE || !path || !*path)
    {
-      rsx->crt_shader_active = false;
+      rsx->crt_shader_id = -1;
       return true;
    }
    if (type == RARCH_SHADER_CG)
    {
-      rsx->crt_shader_active = true;
+      static const char *crt_names[RSX_CRT_SHADER_COUNT] = {
+         "crt-easymode", "zfast-crt", "crt-gdv-mini", "fakelottes"
+      };
+      int id = rsx_match_crt_shader_str(path);
+      if (id < 0)
+      {
+         /* Saved core/game/global presets (e.g. FinalBurn Neo.cgp or retroarch.cgp)
+          * reference the underlying shader inside the file body. */
+         FILE *f = fopen(path, "rb");
+         if (f)
+         {
+            char buf[2048];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            id = rsx_match_crt_shader_str(buf);
+         }
+      }
+      if (id < 0)
+         id = RSX_SHADER_CRT_GDV_MINI;
+      rsx->crt_shader_id = id;
+      RARCH_LOG("[RSX] Active built-in CRT shader: %s (%s)\n", crt_names[id], path);
       return true;
    }
    return false;

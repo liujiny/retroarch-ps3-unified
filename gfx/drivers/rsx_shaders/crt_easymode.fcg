@@ -1,6 +1,8 @@
 /*
-    CRT Shader by EasyMode (PSL1GHT RSX fast float version)
+    CRT Shader by EasyMode (PSL1GHT RSX rotation-aware fast float version)
     License: GPL
+    Updated: rotation-aware via output_size.z so 90/270-deg vertical cores
+    (e.g. CV1000 320x240) align scanlines and RGB mask cleanly with TV axes.
 */
 
 #define BRIGHT_BOOST 1.2
@@ -27,14 +29,20 @@ float3 tex2d_dilate(sampler2D tex, float2 c)
     return col * col;
 }
 
-float4 crt_easymode_fast(float2 texture_size, float2 video_size, float2 output_size, float2 coords, sampler2D tex)
+float4 crt_easymode_fast(float4 texture_size, float4 output_size, float2 coords, sampler2D tex)
 {
-    float2 inv_tex = 1.0 / texture_size;
-    float2 dx = float2(inv_tex.x, 0.0);
-    float2 dy = float2(0.0, inv_tex.y);
-    float2 pix_co = coords * texture_size - 0.5;
-    float2 tex_co = (floor(pix_co) + 0.5) * inv_tex;
+    float is_vert      = output_size.z;
+    float2 scr_uv      = (is_vert > 0.5) ? coords.yx       : coords.xy;
+    float2 scr_tex     = (is_vert > 0.5) ? texture_size.yx : texture_size.xy;
+    float2 inv_scr_tex = (is_vert > 0.5) ? texture_size.wz : texture_size.zw;
+
+    float2 pix_co = scr_uv * scr_tex - 0.5;
+    float2 base_uv = (floor(pix_co) + 0.5) * inv_scr_tex;
     float2 dist = frac(pix_co);
+
+    float2 dx = (is_vert > 0.5) ? float2(0.0, inv_scr_tex.x) : float2(inv_scr_tex.x, 0.0);
+    float2 dy = (is_vert > 0.5) ? float2(inv_scr_tex.y, 0.0) : float2(0.0, inv_scr_tex.y);
+    float2 tex_co = (is_vert > 0.5) ? base_uv.yx : base_uv.xy;
 
     float curve_x = curve_distance(dist.x, SHARPNESS_H);
     float3 col  = lerp(tex2d_dilate(tex, tex_co),      tex2d_dilate(tex, tex_co + dx),      curve_x);
@@ -45,12 +53,12 @@ float4 crt_easymode_fast(float2 texture_size, float2 video_size, float2 output_s
     float bright = (max(col.r, max(col.g, col.b)) + luma) * 0.5;
     float scan_bright = clamp(bright, SCANLINE_BRIGHT_MIN, SCANLINE_BRIGHT_MAX);
 
-    float wave = cos(coords.y * 2.0 * PI * texture_size.y) * 0.5 + 0.5;
+    float wave = cos(scr_uv.y * 2.0 * PI * scr_tex.y) * 0.5 + 0.5;
     float scan_weight = 1.0 - (wave * sqrt(max(wave, 0.0))) * SCANLINE_STRENGTH;
-    if (video_size.y >= SCANLINE_CUTOFF) scan_weight = 1.0;
+    if (scr_tex.y >= SCANLINE_CUTOFF) scan_weight = 1.0;
 
     float mask = 1.0 - MASK_STRENGTH;
-    float mod_x = floor(coords.x * output_size.x * texture_size.x / video_size.x);
+    float mod_x = floor(scr_uv.x * output_size.x);
     float dot_no = mod_x - 3.0 * floor(mod_x * (1.0 / 3.0));
     float3 mask_weight = (dot_no < 0.5) ? float3(1.0, mask, mask)
                        : ((dot_no < 1.5) ? float3(mask, 1.0, mask) : float3(mask, mask, 1.0));
@@ -61,18 +69,17 @@ float4 crt_easymode_fast(float2 texture_size, float2 video_size, float2 output_s
     col *= mask_weight;
     col = pow(max(col, float3(0.0)), float3(1.0 / 1.8));
 
-    return float4(col * BRIGHT_BOOST, 1.0);
+    return float4(saturate(col * BRIGHT_BOOST), 1.0);
 }
 
 void main
 (
   uniform sampler2D texture,
-  uniform float2 texture_size,
-  uniform float2 video_size,
-  uniform float2 output_size,
+  uniform float4 texture_size,
+  uniform float4 output_size,
   float2 texcoord : TEXCOORD0,
   out float4 oColor : COLOR
 )
 {
-  oColor = crt_easymode_fast(texture_size, video_size, output_size, texcoord, texture);
+  oColor = crt_easymode_fast(texture_size, output_size, texcoord, texture);
 }

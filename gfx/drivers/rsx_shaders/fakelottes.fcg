@@ -1,0 +1,84 @@
+/*
+    fakelottes (PSL1GHT RSX rotation-aware arcade shadow-mask CRT)
+    Inspired by Timothy Lottes CRT / fakelottes — Public Domain / GPL
+    - 3 hardware bilinear tex2D fetches (2 scanline taps + 1 soft bloom tap)
+    - Staggered arcade RGB shadow mask aligned to physical TV X/Y pixels
+    - Rotation-aware via output_size.z (1.0 when rotated 90/270 deg, e.g. CV1000)
+*/
+
+#define H_SHARP      0.55
+#define SCAN_DARK    10.5
+#define SCAN_BRIGHT  4.6
+#define BLOOM_AMT    0.15
+#define MASK_DARK    0.76
+#define MASK_LIGHT   1.12
+#define BRIGHTBOOST  1.20
+#define GAMMA_OUT    (1.0 / 2.05)
+#define SCAN_CUTOFF  400.0
+
+void main
+(
+  uniform sampler2D texture,
+  uniform float4 texture_size,
+  uniform float4 output_size,
+  float2 texcoord : TEXCOORD0,
+  out float4 oColor : COLOR
+)
+{
+  float is_vert      = output_size.z;
+  float2 scr_uv      = (is_vert > 0.5) ? texcoord.yx     : texcoord.xy;
+  float2 scr_tex     = (is_vert > 0.5) ? texture_size.yx : texture_size.xy;
+  float2 inv_scr_tex = (is_vert > 0.5) ? texture_size.wz : texture_size.zw;
+
+  float2 p = scr_uv * scr_tex - 0.5;
+  float2 i = floor(p);
+  float2 f = p - i;
+
+  /* Arcade CRT softer horizontal beam + 2-tap vertical scanlines */
+  float fx  = lerp(f.x, f.x * f.x * (3.0 - 2.0 * f.x), H_SHARP);
+  float ux  = (i.x + fx + 0.5) * inv_scr_tex.x;
+  float uy0 = (i.y + 0.5)      * inv_scr_tex.y;
+  float uy1 = (i.y + 1.5)      * inv_scr_tex.y;
+
+  float2 uv0 = (is_vert > 0.5) ? float2(uy0, ux) : float2(ux, uy0);
+  float2 uv1 = (is_vert > 0.5) ? float2(uy1, ux) : float2(ux, uy1);
+
+  float3 c0   = tex2D(texture, uv0).rgb;
+  float3 c1   = tex2D(texture, uv1).rgb;
+  float3 glow = tex2D(texture, texcoord).rgb;
+
+  float3 lin0 = c0 * c0;
+  float3 lin1 = c1 * c1;
+  float3 ling = glow * glow;
+
+  float3 col;
+  if (scr_tex.y >= SCAN_CUTOFF)
+  {
+    col = lerp(lin0, lin1, f.y);
+  }
+  else
+  {
+    float l0 = max(lin0.r, max(lin0.g, lin0.b));
+    float l1 = max(lin1.r, max(lin1.g, lin1.b));
+    float s0 = lerp(SCAN_DARK, SCAN_BRIGHT, l0);
+    float s1 = lerp(SCAN_DARK, SCAN_BRIGHT, l1);
+    float d0 = f.y;
+    float d1 = 1.0 - f.y;
+    col = lin0 * exp2(-s0 * d0 * d0) + lin1 * exp2(-s1 * d1 * d1);
+  }
+
+  /* Subtle arcade phosphor halation */
+  col = lerp(col, ling, BLOOM_AMT);
+
+  /* Staggered Lottes RGB shadow mask on physical screen X/Y */
+  float mx = floor(scr_uv.x * output_size.x);
+  float my = floor(scr_uv.y * output_size.y);
+  float odd_row = step(0.5, frac(my * 0.5));
+  float triad = frac((mx + odd_row * 1.5) * (1.0 / 3.0));
+  float3 mask = (triad < 0.3333) ? float3(MASK_LIGHT, MASK_DARK,  MASK_DARK)
+              : ((triad < 0.6666) ? float3(MASK_DARK,  MASK_LIGHT, MASK_DARK)
+                                  : float3(MASK_DARK,  MASK_DARK,  MASK_LIGHT));
+
+  col = pow(max(col * mask, float3(0.0)), float3(GAMMA_OUT)) * BRIGHTBOOST;
+  oColor = float4(saturate(col), 1.0);
+}
