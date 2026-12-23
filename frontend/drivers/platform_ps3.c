@@ -307,6 +307,13 @@ static void frontend_ps3_init(void *data)
    cellSysmoduleLoadModule(CELL_SYSMODULE_SYSUTIL_NP);
 #endif
 
+#if defined(__PSL1GHT__) && !defined(IS_SALAMANDER)
+   {
+      extern gcmContextData *ps3_rsx_ensure_context(void);
+      ps3_rsx_ensure_context();
+   }
+#endif
+
 #ifdef HAVE_LIGHTGUN
    cellSysmoduleLoadModule(SYSMODULE_GEM);
    cellSysmoduleLoadModule(SYSMODULE_CAMERA);

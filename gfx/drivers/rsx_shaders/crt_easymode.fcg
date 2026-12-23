@@ -1,0 +1,78 @@
+/*
+    CRT Shader by EasyMode (PSL1GHT RSX fast float version)
+    License: GPL
+*/
+
+#define BRIGHT_BOOST 1.2
+#define MASK_STRENGTH 0.3
+#define SCANLINE_BRIGHT_MIN 0.35
+#define SCANLINE_BRIGHT_MAX 0.65
+#define SCANLINE_CUTOFF 400.0
+#define SCANLINE_STRENGTH 1.0
+#define SHARPNESS_H 0.5
+#define SHARPNESS_V 1.0
+#define PI 3.14159265
+
+float curve_distance(float x, float sharp)
+{
+    float x_step = step(0.5, x);
+    float d = x - x_step;
+    float curve = 0.5 - sqrt(max(0.25 - d * d, 0.0)) * sign(0.5 - x);
+    return lerp(x, curve, sharp);
+}
+
+float3 tex2d_dilate(sampler2D tex, float2 c)
+{
+    float3 col = tex2D(tex, c).rgb;
+    return col * col;
+}
+
+float4 crt_easymode_fast(float2 texture_size, float2 video_size, float2 output_size, float2 coords, sampler2D tex)
+{
+    float2 inv_tex = 1.0 / texture_size;
+    float2 dx = float2(inv_tex.x, 0.0);
+    float2 dy = float2(0.0, inv_tex.y);
+    float2 pix_co = coords * texture_size - 0.5;
+    float2 tex_co = (floor(pix_co) + 0.5) * inv_tex;
+    float2 dist = frac(pix_co);
+
+    float curve_x = curve_distance(dist.x, SHARPNESS_H);
+    float3 col  = lerp(tex2d_dilate(tex, tex_co),      tex2d_dilate(tex, tex_co + dx),      curve_x);
+    float3 col2 = lerp(tex2d_dilate(tex, tex_co + dy), tex2d_dilate(tex, tex_co + dx + dy), curve_x);
+    col = lerp(col, col2, curve_distance(dist.y, SHARPNESS_V));
+
+    float luma = dot(float3(0.2126, 0.7152, 0.0722), col);
+    float bright = (max(col.r, max(col.g, col.b)) + luma) * 0.5;
+    float scan_bright = clamp(bright, SCANLINE_BRIGHT_MIN, SCANLINE_BRIGHT_MAX);
+
+    float wave = cos(coords.y * 2.0 * PI * texture_size.y) * 0.5 + 0.5;
+    float scan_weight = 1.0 - (wave * sqrt(max(wave, 0.0))) * SCANLINE_STRENGTH;
+    if (video_size.y >= SCANLINE_CUTOFF) scan_weight = 1.0;
+
+    float mask = 1.0 - MASK_STRENGTH;
+    float mod_x = floor(coords.x * output_size.x * texture_size.x / video_size.x);
+    float dot_no = mod_x - 3.0 * floor(mod_x * (1.0 / 3.0));
+    float3 mask_weight = (dot_no < 0.5) ? float3(1.0, mask, mask)
+                       : ((dot_no < 1.5) ? float3(mask, 1.0, mask) : float3(mask, mask, 1.0));
+
+    col2 = col;
+    col *= scan_weight;
+    col = lerp(col, col2, scan_bright);
+    col *= mask_weight;
+    col = pow(max(col, float3(0.0)), float3(1.0 / 1.8));
+
+    return float4(col * BRIGHT_BOOST, 1.0);
+}
+
+void main
+(
+  uniform sampler2D texture,
+  uniform float2 texture_size,
+  uniform float2 video_size,
+  uniform float2 output_size,
+  float2 texcoord : TEXCOORD0,
+  out float4 oColor : COLOR
+)
+{
+  oColor = crt_easymode_fast(texture_size, video_size, output_size, texcoord, texture);
+}

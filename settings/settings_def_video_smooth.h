@@ -6,6 +6,6 @@
 
 S_BOOL(video_smooth, VIDEO_SMOOTH,
       "video_smooth",
-      DEFAULT_VIDEO_SMOOTH, SD_FLAG_NONE, 0, CMD_EVENT_REINIT,
+      DEFAULT_VIDEO_SMOOTH, SD_FLAG_NONE, 0, CMD_EVENT_NONE,
       "Bilinear Filtering",
       "Add a slight blur to the image to soften hard pixel edges. This option has very little impact on performance. Should be disabled if using shaders.")
