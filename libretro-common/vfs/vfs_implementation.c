@@ -2000,6 +2000,52 @@ int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
       free(aside);
       return ret;
    }
+#elif defined(__PS3__) || defined(__PSL1GHT__)
+   /* PS3 LV2 sysLv2FsRename / cellFsRename refuses to overwrite an existing
+    * destination (EEXIST). Mirror the Vita move-aside replace pattern so
+    * temp-file atomic saves (retroarch.cfg, .opt, .rmp, overrides) succeed
+    * without a missing-file window if rename fails. */
+   {
+      sysFSStat st;
+      size_t _len;
+      char *aside;
+      int ret;
+
+      if (!old_path || !*old_path || !new_path || !*new_path)
+         return -1;
+
+      if (strcmp(old_path, new_path) == 0)
+         return 0;
+
+      if (rename(old_path, new_path) == 0)
+         return 0;
+
+      /* Only worth trying when there is a destination to move aside. */
+      if (sysFsStat(new_path, &st) != FS_SUCCEEDED)
+         return -1;
+
+      _len = strlen(new_path);
+      if (!(aside = (char*)malloc(_len + sizeof(".old"))))
+         return -1;
+      memcpy(aside, new_path, _len);
+      memcpy(aside + _len, ".old", sizeof(".old"));
+
+      ret = -1;
+      remove(aside);
+      if (rename(new_path, aside) == 0)
+      {
+         if (rename(old_path, new_path) == 0)
+         {
+            remove(aside);
+            ret = 0;
+         }
+         else
+            rename(aside, new_path);
+      }
+
+      free(aside);
+      return ret;
+   }
 #else
    /* Every other platform */
    if (!old_path || !*old_path || !new_path || !*new_path)

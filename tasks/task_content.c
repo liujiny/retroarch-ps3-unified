@@ -3134,6 +3134,38 @@ bool task_push_load_content_with_core(
       retro_task_callback_t cb,
       void *user_data)
 {
+#if !defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+   /* On static-core consoles (PS3/PSL1GHT), honor always_reload_core_on_run_content
+    * when replacing already-loaded content via Load Content -> Current Core.
+    * Respawning a fresh core process avoids heap/LV2/VRAM fragmentation and stale
+    * SPU state across consecutive ROM switches without Close Content. */
+   {
+      settings_t *settings  = config_get_ptr();
+      const char *core_path = path_get(RARCH_PATH_CORE);
+      if (     settings && settings->bools.always_reload_core_on_run_content
+            && type == CORE_TYPE_PLAIN
+            && fullpath && *fullpath
+            && !path_is_empty(RARCH_PATH_CONTENT)
+            && core_path && *core_path
+            && path_is_valid(core_path))
+      {
+         content_information_ctx_t content_ctx;
+         content_state_t *p_content  = content_state_get_ptr();
+         runloop_state_t *runloop_st = runloop_state_get_ptr();
+         content_information_ctx_init(&content_ctx, settings, runloop_st, false);
+         task_push_to_history_list_from_playlist_pre_load_static(
+               fullpath, core_path);
+         if (command_event_cmd_exec(p_content, fullpath, &content_ctx, false))
+         {
+            retroarch_ctl(RARCH_CTL_SET_SHUTDOWN, NULL);
+            retroarch_menu_running_finished(true);
+            content_information_ctx_free(&content_ctx);
+            return true;
+         }
+         content_information_ctx_free(&content_ctx);
+      }
+   }
+#endif
    path_set(RARCH_PATH_CONTENT, fullpath);
    return task_load_content_internal_wrap(content_info, type, false);
 }

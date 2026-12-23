@@ -2554,6 +2554,11 @@ void command_event_remove_current_config(enum override_type type)
 }
 #endif
 
+#ifdef PS3_CV1K_STREAM_STATES
+extern int ps3_direct_stream_save(const char *path) __attribute__((weak));
+extern int ps3_direct_stream_load(const char *path) __attribute__((weak));
+#endif
+
 bool command_event_main_state(unsigned cmd)
 {
    char msg[128]               = "";
@@ -2603,16 +2608,29 @@ bool command_event_main_state(unsigned cmd)
 
                if (cmd == CMD_EVENT_SAVE_STATE)
                {
-                  bool queued = content_save_state(state_path, true);
-                  RARCH_LOG("[State] save dispatch for slot %d, path "
-                        "\"%s\": content_save_state queued=%s "
-                        "(auto_index=%s, max_keep=%u). NOTE: actual disk "
-                        "write is asynchronous; success is only known when "
-                        "the save task completes.\n",
-                        settings->ints.state_slot, state_path,
-                        queued ? "yes" : "NO",
-                        savestate_auto_index ? "on" : "off",
-                        savestate_max_keep);
+#ifdef PS3_CV1K_STREAM_STATES
+                  if (ps3_direct_stream_save)
+                  {
+                     if (!state_path[0] || !ps3_direct_stream_save(state_path))
+                     {
+                        _len = strlcpy(msg, "Could not write save state", sizeof(msg));
+                        break;
+                     }
+                  }
+                  else
+#endif
+                  {
+                     bool queued = content_save_state(state_path, true);
+                     RARCH_LOG("[State] save dispatch for slot %d, path "
+                           "\"%s\": content_save_state queued=%s "
+                           "(auto_index=%s, max_keep=%u). NOTE: actual disk "
+                           "write is asynchronous; success is only known when "
+                           "the save task completes.\n",
+                           settings->ints.state_slot, state_path,
+                           queued ? "yes" : "NO",
+                           savestate_auto_index ? "on" : "off",
+                           savestate_max_keep);
+                  }
                }
                else
                   content_save_state_to_ram();
@@ -2632,7 +2650,14 @@ bool command_event_main_state(unsigned cmd)
             {
                bool res = false;
                if (cmd == CMD_EVENT_LOAD_STATE)
-                  res = content_load_state(state_path, false, false);
+               {
+#ifdef PS3_CV1K_STREAM_STATES
+                  if (ps3_direct_stream_load)
+                     res = state_path[0] && ps3_direct_stream_load(state_path);
+                  else
+#endif
+                     res = content_load_state(state_path, false, false);
+               }
                else
                   res = content_load_state_from_ram();
 

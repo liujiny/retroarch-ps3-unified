@@ -3078,9 +3078,19 @@ void core_info_set_savestate_probe(core_info_savestate_probe_t probe)
    core_info_savestate_probe = probe;
 }
 
+#ifdef PS3_CV1K_STREAM_STATES
+extern int ps3_direct_stream_save(const char *path) __attribute__((weak));
+#endif
+
 /* PERF-1: Common helper for all savestate support level checks */
 static bool core_info_current_supports_savestate_level(uint32_t min_level)
 {
+#ifdef PS3_CV1K_STREAM_STATES
+   /* Cores that link the PS3 direct-stream state backend (FBNeo / CV1K)
+    * remain savestate-capable even when Quick Menu rebuilds core metadata. */
+   if (min_level <= CORE_INFO_SAVESTATE_BASIC && ps3_direct_stream_save)
+      return !retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL);
+#endif
    core_info_state_t *p_coreinfo   = &core_info_st;
    settings_t        *settings     = config_get_ptr();
    if (settings->bools.core_info_savestate_bypass)

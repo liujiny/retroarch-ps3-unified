@@ -25,6 +25,11 @@
 
 #define AUDIO_BLOCKS 8
 #define AUDIO_CHANNELS 2
+#define AUDIO_RATE 48000
+#define AUDIO_MAX_LATENCY_MS 256
+#ifndef PS3_AUDIO_THREAD_PRIORITY
+#define PS3_AUDIO_THREAD_PRIORITY 1500
+#endif
 
 /* Bound on any wait for the audio thread to consume, in microseconds
  * (sysLwCondWait's unit; 0 there means no timeout at all), and how many
@@ -35,9 +40,10 @@
 typedef struct
 {
    fifo_buffer_t *buffer;
+   size_t prime_bytes;
+   bool primed;
    sys_ppu_thread_t thread;
    sys_lwmutex_t lock;
-   sys_lwmutex_t cond_lock;
    sys_lwcond_t cond;
    uint32_t audio_port;
    bool nonblock;
@@ -67,12 +73,23 @@ static void ps3_event_loop(uint64_t data)
       sysEventQueueReceive(id, &event, PS3_SYS_NO_TIMEOUT);
 
       sysLwMutexLock(&aud->lock, PS3_SYS_NO_TIMEOUT);
-      if (FIFO_READ_AVAIL(aud->buffer) >= sizeof(out_tmp))
-         fifo_read(aud->buffer, out_tmp, sizeof(out_tmp));
-      else
-         memset(out_tmp, 0, sizeof(out_tmp));
-      sysLwMutexUnlock(&aud->lock);
+      if (aud->quit_thread)
+      {
+         sysLwCondSignal(&aud->cond);
+         sysLwMutexUnlock(&aud->lock);
+         break;
+      }
+      {
+         const size_t available = FIFO_READ_AVAIL(aud->buffer);
+         if (!aud->primed && available >= aud->prime_bytes)
+            aud->primed = true;
+         if (aud->primed && available >= sizeof(out_tmp))
+            fifo_read(aud->buffer, out_tmp, sizeof(out_tmp));
+         else
+            memset(out_tmp, 0, sizeof(out_tmp));
+      }
       sysLwCondSignal(&aud->cond);
+      sysLwMutexUnlock(&aud->lock);
 
       audioAddData(aud->audio_port, out_tmp,
             AUDIO_BLOCK_SAMPLES, 1.0);
@@ -88,20 +105,19 @@ static void *ps3_audio_init(const char *device,
       unsigned *new_rate)
 {
    audioPortParam params;
+   size_t fifo_blocks;
+   const size_t bytes_per_block =
+         AUDIO_BLOCK_SAMPLES * AUDIO_CHANNELS * sizeof(float);
    ps3_audio_t *data                 = NULL;
 #ifdef __PSL1GHT__
    sys_lwmutex_attr_t lock_attr      =
    {SYS_LWMUTEX_ATTR_PROTOCOL, SYS_LWMUTEX_ATTR_RECURSIVE, "\0"};
-   sys_lwmutex_attr_t cond_lock_attr =
-   {SYS_LWMUTEX_ATTR_PROTOCOL, SYS_LWMUTEX_ATTR_RECURSIVE, "\0"};
    sys_lwcond_attr_t cond_attr       = {"\0"};
 #else
    sys_lwmutex_attr_t lock_attr;
-   sys_lwmutex_attr_t cond_lock_attr;
    sys_lwcond_attr_t cond_attr;
 
    sys_lwmutex_attribute_initialize(lock_attr);
-   sys_lwmutex_attribute_initialize(cond_lock_attr);
    sys_lwcond_attribute_initialize(cond_attr);
 #endif
 
@@ -128,12 +144,32 @@ static void *ps3_audio_init(const char *device,
       return NULL;
    }
 
-   data->buffer = fifo_new(AUDIO_BLOCK_SAMPLES *
-         AUDIO_CHANNELS * AUDIO_BLOCKS * sizeof(float));
+   /* Keep the physical CellAudio port at eight blocks. The frontend
+    * latency setting controls the separate software queue in device frames. */
+   if (latency > AUDIO_MAX_LATENCY_MS)
+      latency = AUDIO_MAX_LATENCY_MS;
+   fifo_blocks = (AUDIO_RATE * latency + AUDIO_BLOCK_SAMPLES * 1000 - 1)
+      / (AUDIO_BLOCK_SAMPLES * 1000);
+   if (fifo_blocks < AUDIO_BLOCKS)
+      fifo_blocks = AUDIO_BLOCKS;
+   data->buffer = fifo_new(bytes_per_block * fifo_blocks);
+   if (!data->buffer)
+   {
+      audioPortClose(data->audio_port);
+      audioQuit();
+      free(data);
+      return NULL;
+   }
+   /* A larger queue does not build reserve if vblank already paces the
+    * producer. Gate the first real block until the requested reserve exists.
+    * Retain the original low-latency start for an eight-block queue. */
+   data->prime_bytes = fifo_blocks > AUDIO_BLOCKS
+      ? bytes_per_block * (fifo_blocks - 1) : bytes_per_block;
+   if (new_rate)
+      *new_rate = AUDIO_RATE;
 
    sysLwMutexCreate(&data->lock, &lock_attr);
-   sysLwMutexCreate(&data->cond_lock, &cond_lock_attr);
-   sysLwCondCreate(&data->cond, &data->cond_lock, &cond_attr);
+   sysLwCondCreate(&data->cond, &data->lock, &cond_attr);
 
    audioPortStart(data->audio_port);
    data->started = true;
@@ -141,44 +177,50 @@ static void *ps3_audio_init(const char *device,
 #ifdef __PSL1GHT__
    data,
 #else
-   (uint64_t)data,
+   (uint64_t)(uintptr_t)data,
 #endif
-   1500, 0x1000, SYS_THREAD_CREATE_JOINABLE, (char*)"sound");
+   PS3_AUDIO_THREAD_PRIORITY, 0x1000, SYS_THREAD_CREATE_JOINABLE, (char*)"sound");
 
    return data;
 }
 
 static ssize_t ps3_audio_write(void *data, const void *s, size_t len)
 {
-   ps3_audio_t *aud = data;
-
-   if (aud->nonblock)
-   {
-      if (FIFO_WRITE_AVAIL(aud->buffer) < len)
-         return 0;
-   }
-
-   {
-      /* The audio thread signals each time it consumes a block. One
-       * that has stopped - the port closed, the thread quitting -
-       * signals nothing; the wait is timed and capped, and the write
-       * then returns having written nothing rather than holding the
-       * caller. */
-      int laps = PS3_AUDIO_WAIT_LAPS;
-      while (FIFO_WRITE_AVAIL(aud->buffer) < len)
-      {
-         if (!aud->started || aud->quit_thread)
-            return 0;
-         sysLwCondWait(&aud->cond, PS3_AUDIO_WAIT_US);
-         if (--laps < 0)
-            return 0;
-      }
-   }
+   ps3_audio_t *aud     = data;
+   size_t written       = 0;
+   const uint8_t *input = (const uint8_t*)s;
 
    sysLwMutexLock(&aud->lock, PS3_SYS_NO_TIMEOUT);
-   fifo_write(aud->buffer, s, len);
+   while (written < len && !aud->quit_thread)
+   {
+      size_t avail = FIFO_WRITE_AVAIL(aud->buffer);
+      size_t chunk = len - written;
+      avail -= avail % (AUDIO_CHANNELS * sizeof(float));
+      if (!avail)
+      {
+         int laps = PS3_AUDIO_WAIT_LAPS;
+         if (aud->nonblock || !aud->started)
+            break;
+         while (!aud->quit_thread && aud->started)
+         {
+            sysLwCondWait(&aud->cond, PS3_AUDIO_WAIT_US);
+            avail = FIFO_WRITE_AVAIL(aud->buffer);
+            avail -= avail % (AUDIO_CHANNELS * sizeof(float));
+            if (avail)
+               break;
+            if (--laps < 0)
+               break;
+         }
+         if (!avail)
+            break;
+      }
+      if (chunk > avail)
+         chunk = avail;
+      fifo_write(aud->buffer, input + written, chunk);
+      written += chunk;
+   }
    sysLwMutexUnlock(&aud->lock);
-   return len;
+   return (ssize_t)written;
 }
 
 static bool ps3_audio_stop(void *data)
@@ -233,7 +275,6 @@ static void ps3_audio_free(void *data)
    fifo_free(aud->buffer);
 
    sysLwMutexDestroy(&aud->lock);
-   sysLwMutexDestroy(&aud->cond_lock);
    sysLwCondDestroy(&aud->cond);
 
    free(data);
@@ -265,26 +306,35 @@ static size_t ps3_audio_buffer_size(void *data)
 static size_t ps3_audio_wait_writable(void *data, size_t len)
 {
    ps3_audio_t *aud = data;
-   size_t avail;
+   size_t avail     = 0;
    int laps         = PS3_AUDIO_WAIT_LAPS;
 
    if (len > (aud->buffer->size - 1) / 2)
       len = (aud->buffer->size - 1) / 2;
 
+   sysLwMutexLock(&aud->lock, PS3_SYS_NO_TIMEOUT);
    for (;;)
    {
       if (!aud->started || aud->quit_thread)
-         return 0;
-      avail = ps3_audio_write_avail(aud);
+      {
+         avail = 0;
+         break;
+      }
+      avail = FIFO_WRITE_AVAIL(aud->buffer);
       if (avail >= len)
-         return avail;
+         break;
       /* Timed and capped, as in the write: no room after this many
        * waits is a thread that has stopped consuming, and the pass is
        * handed back as no space coming from this call. */
       sysLwCondWait(&aud->cond, PS3_AUDIO_WAIT_US);
       if (--laps < 0)
-         return 0;
+      {
+         avail = 0;
+         break;
+      }
    }
+   sysLwMutexUnlock(&aud->lock);
+   return avail;
 }
 
 audio_driver_t audio_ps3 = {

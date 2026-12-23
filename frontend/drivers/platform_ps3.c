@@ -197,13 +197,13 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
       void *args, void *params_data)
 {
    char content_info_path[PATH_MAX_LENGTH];
+#ifndef IS_SALAMANDER
+   struct rarch_main_wrap *params = (struct rarch_main_wrap*)params_data;
+#endif
 #ifndef __PSL1GHT__
    CellGameContentSize size;
    unsigned int type, attributes;
    char dirname[CELL_GAME_DIRNAME_SIZE];
-#ifndef IS_SALAMANDER
-   struct rarch_main_wrap *params = (struct rarch_main_wrap*)params_data;
-#endif
 #endif
 #ifndef IS_SALAMANDER
    bool verbosity = verbosity_is_enabled();
@@ -225,6 +225,22 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
 
 #ifdef __PSL1GHT__
    use_app_path(content_info_path);
+#ifndef IS_SALAMANDER
+   if (params && *argc > 1 && (argv[1] && *argv[1]))
+#ifdef HAVE_NETWORKING
+   if (!string_is_equal(argv[1], "-H") && !string_is_equal(argv[1], "-C"))
+#endif
+   {
+      params->content_path  = argv[1];
+      params->sram_path     = NULL;
+      params->state_path    = NULL;
+      params->config_path   = NULL;
+      params->libretro_path = NULL;
+      params->flags        &= ~(RARCH_MAIN_WRAP_FLAG_VERBOSE
+                              | RARCH_MAIN_WRAP_FLAG_NO_CONTENT);
+      params->flags        |=   RARCH_MAIN_WRAP_FLAG_TOUCHED;
+   }
+#endif
 #else
    memset(&size, 0, sizeof(size));
    cellGameBootCheck(&type, &attributes, &size, dirname);

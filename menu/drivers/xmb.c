@@ -2556,6 +2556,11 @@ static void xmb_selection_pointer_changed(
       }
    }
 
+   /* Kill any in-flight list item tweens (e.g. from xmb_list_open_new or rapid
+    * prior scroll steps) before snapping or re-pushing new targets, preventing
+    * stale animations from pulling icons/labels back during fast navigation. */
+   gfx_animation_kill_by_tag(&tag);
+
    for (i = 0; i < end; i++)
    {
       float iy, real_iy;
@@ -2585,6 +2590,7 @@ static void xmb_selection_pointer_changed(
             || real_iy > height + threshold)
       {
          node->alpha = node->label_alpha = ia;
+         node->x     = 0;
          node->y     = iy;
          node->zoom  = iz;
       }

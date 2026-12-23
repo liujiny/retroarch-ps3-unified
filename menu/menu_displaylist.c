@@ -256,7 +256,11 @@ static bool menu_displaylist_playlist_within_budget(void *ud)
 static void menu_displaylist_dirwalk_refresh(unsigned tag)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   (void)tag;
+   if (tag == MENU_DIRWALK_TAG_PLAYLISTS
+         && menu_st->driver_ctx
+         && menu_st->driver_ctx->environ_cb)
+      menu_st->driver_ctx->environ_cb(MENU_ENVIRON_RESET_HORIZONTAL_LIST,
+            NULL, menu_st->userdata);
    menu_st->flags            |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH
                               |  MENU_ST_FLAG_PREVENT_POPULATE;
 }
@@ -4566,23 +4570,37 @@ static unsigned menu_displaylist_parse_playlists(
 #endif
    }
 
-   menu_dirwalk_set_refresh_cb(menu_displaylist_dirwalk_refresh);
-   walk_status = menu_dirwalk_request(path, NULL, true,
-         show_hidden_files, true, MENU_DIRWALK_SORT_IGNORE_EXT,
-         MENU_DIRWALK_TAG_PLAYLISTS, &walk_list);
-
-   if (walk_status == MENU_DIRWALK_PENDING)
+   if (horizontal)
    {
-      /* The playlist-directory walk continues in the background;
-       * the refresh callback rebuilds this list on completion. */
-      if (menu_entries_append(info_list,
-            msg_hash_to_str(MSG_LOADING), "",
-            MSG_UNKNOWN, MENU_SETTING_NO_ITEM, 0, 0, NULL))
-         count++;
-      return count;
+      /* Horizontal tabs live in the menu driver's own horizontal_list, not in
+       * the transient displaylist. Never emit a dummy "Loading..." tab there:
+       * enumerate the small playlists directory synchronously so XMB builds
+       * real playlist tabs immediately on boot. */
+      walk_list = dir_list_new(path, NULL, true, show_hidden_files, true, false);
+      if (!walk_list)
+         return count;
+      dir_list_sort_ignore_ext(walk_list, true);
    }
-   if (walk_status != MENU_DIRWALK_DONE || !walk_list)
-      return count;   /* same early-out as a failed walk before */
+   else
+   {
+      menu_dirwalk_set_refresh_cb(menu_displaylist_dirwalk_refresh);
+      walk_status = menu_dirwalk_request(path, NULL, true,
+            show_hidden_files, true, MENU_DIRWALK_SORT_IGNORE_EXT,
+            MENU_DIRWALK_TAG_PLAYLISTS, &walk_list);
+
+      if (walk_status == MENU_DIRWALK_PENDING)
+      {
+         /* The playlist-directory walk continues in the background;
+          * the refresh callback rebuilds this list on completion. */
+         if (menu_entries_append(info_list,
+               msg_hash_to_str(MSG_LOADING), "",
+               MSG_UNKNOWN, MENU_SETTING_NO_ITEM, 0, 0, NULL))
+            count++;
+         return count;
+      }
+      if (walk_status != MENU_DIRWALK_DONE || !walk_list)
+         return count;   /* same early-out as a failed walk before */
+   }
 
    /* Move the completed listing (sorted by the module) into the
     * local list the loop below reads. */

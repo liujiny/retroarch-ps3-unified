@@ -9517,10 +9517,12 @@ bool retroarch_main_quit(void)
 #if !defined(HAVE_DYNAMIC)
    {
       /* Salamander sets RUNLOOP_FLAG_SHUTDOWN_INITIATED prior, so we need to handle it separately */
-      /* config_save_file_salamander() must be called independent of config_save_on_exit */
-      config_save_file_salamander();
+      /* config_save_file_salamander() must be called independent of config_save_on_exit,
+       * while avoiding a duplicate call when CMD_EVENT_MENU_SAVE_CURRENT_CONFIG runs it. */
       if (config_save_on_exit)
          command_event(CMD_EVENT_MENU_SAVE_CURRENT_CONFIG, NULL);
+      else
+         config_save_file_salamander();
    }
 #endif
 

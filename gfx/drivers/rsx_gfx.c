@@ -56,9 +56,9 @@
 #define RSX_MAX_MENU_BUFFERS 2
 #define RSX_MAX_TEXTURES 4
 #define RSX_MAX_SHADERS 3
-#define RSX_MAX_VERTICES 4
-#define RSX_MAX_TEXTURE_VERTICES 4096 /* Set > 0 for preallocated texture vertices */
-#define RSX_MAX_FONT_VERTICES 8192
+#define RSX_MAX_VERTICES 256
+#define RSX_MAX_TEXTURE_VERTICES 8192 /* Cross-frame ring buffer for menu/UI quads */
+#define RSX_MAX_FONT_VERTICES 16380 /* 2730 * 6, triangle/glyph aligned per-font ring */
 
 #define RSX_SHADER_STOCK_BLEND (RSX_MAX_SHADERS - 1)
 #define RSX_SHADER_MENU        (RSX_MAX_SHADERS - 2)
@@ -105,6 +105,7 @@ typedef struct
    gcmTexture tex;
    u32 *data;
    u32 offset;
+   u32 alloc_size;
    u32 wrap_s;
    u32 wrap_t;
    u32 min_filter;
@@ -210,6 +211,8 @@ typedef struct
    unsigned menu_scissor[4];
    bool rgb32;
    bool vsync;
+   bool flip_pending;
+   bool flip_vsync_mode;
    bool smooth;
    bool keep_aspect;
    bool should_resize;
@@ -283,6 +286,7 @@ typedef struct
    u32 pos_offset;
    u32 uv_offset;
    u32 col_offset;
+   int vert_idx;
 } rsx_font_t;
 
 static void rsx_wait_rsx_idle(gcmContextData *context);
@@ -362,34 +366,33 @@ static void gfx_display_rsx_draw(gfx_display_ctx_draw_t *draw,
       return;
 
    {
-      /* The element's own rectangle, top-down: past the screen's edge it
-       * goes negative or beyond the size, where the viewport's transform
-       * (scale, offset) keeps it, and only the viewport's clip rectangle
-       * is held to the screen. Mirroring it back with fabs() drew menu
-       * entries scrolled past the top back over the screen. */
-      int x = (int)draw->x;
-      int y = (int)rsx->height - (int)draw->y - (int)draw->height;
-      int w = (int)draw->width;
-      int h = (int)draw->height;
+      /* Keep viewport scale/offset in float precision to match font rendering
+       * (roundf) and avoid truncation jitter during scrolling/zooming. */
+      float fx = draw->x;
+      float fy = (float)rsx->height - draw->y - draw->height;
+      float fw = draw->width;
+      float fh = draw->height;
       int cx0, cy0, cx1, cy1;
 
-      if (     w <= 0 || h <= 0
-            || x >= (int)rsx->width || y >= (int)rsx->height
-            || x + w <= 0 || y + h <= 0)
+      if (     fw <= 0.0f || fh <= 0.0f
+            || fx >= (float)rsx->width || fy >= (float)rsx->height
+            || fx + fw <= 0.0f || fy + fh <= 0.0f)
          return;
-      cx0 = MAX(x, 0);
-      cy0 = MAX(y, 0);
-      cx1 = MIN(x + w, (int)rsx->width);
-      cy1 = MIN(y + h, (int)rsx->height);
+      cx0 = MAX((int)floorf(fx), 0);
+      cy0 = MAX((int)floorf(fy), 0);
+      cx1 = MIN((int)ceilf(fx + fw), (int)rsx->width);
+      cy1 = MIN((int)ceilf(fy + fh), (int)rsx->height);
+      if (cx1 <= cx0 || cy1 <= cy0)
+         return;
 
       vp.min                = 0.0f;
       vp.max                = 1.0f;
-      vp.scale[0]           = w *  0.5f;
-      vp.scale[1]           = h * -0.5f;
+      vp.scale[0]           = fw *  0.5f;
+      vp.scale[1]           = fh * -0.5f;
       vp.scale[2]           = (vp.max - vp.min) * 0.5f;
       vp.scale[3]           = 0.0f;
-      vp.offset[0]          = x + w * 0.5f;
-      vp.offset[1]          = y + h * 0.5f;
+      vp.offset[0]          = fx + fw * 0.5f;
+      vp.offset[1]          = fy + fh * 0.5f;
       vp.offset[2]          = (vp.max + vp.min) * 0.5f;
       vp.offset[3]          = 0.0f;
 
@@ -407,12 +410,16 @@ static void gfx_display_rsx_draw(gfx_display_ctx_draw_t *draw,
          texture->wrap_t, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
 
 #if RSX_MAX_TEXTURE_VERTICES > 0
-   /* Using preallocated texture vertices uses better memory management but may cause more flickering */
+   if (draw->coords->vertices > RSX_MAX_TEXTURE_VERTICES)
+      return;
+   /* Cross-frame ring buffer: only stall GPU when wrapping back to slot 0 so
+    * PPU never overwrites vertices the RSX is still reading from prior frames. */
    end_vert_idx             = rsx->texture_vert_idx + draw->coords->vertices;
    if (end_vert_idx > RSX_MAX_TEXTURE_VERTICES)
    {
+      rsx_wait_rsx_idle(rsx->context);
       rsx->texture_vert_idx = 0;
-      end_vert_idx          = rsx->texture_vert_idx + draw->coords->vertices;
+      end_vert_idx          = draw->coords->vertices;
    }
    vertices                 = &rsx->texture_vertices[rsx->texture_vert_idx];
 #else
@@ -421,7 +428,7 @@ static void gfx_display_rsx_draw(gfx_display_ctx_draw_t *draw,
    end_vert_idx             = draw->coords->vertices;
    vertices                 = (rsx_vertex_t *)rsxMemalign(128, sizeof(rsx_vertex_t) * draw->coords->vertices);
 #endif
-   for (i = rsx->texture_vert_idx; i < end_vert_idx; i++)
+   for (i = 0; i < (int)draw->coords->vertices; i++)
    {
       vertices[i].x         = *vertex++;
       vertices[i].y         = *vertex++;
@@ -432,11 +439,11 @@ static void gfx_display_rsx_draw(gfx_display_ctx_draw_t *draw,
       vertices[i].b         = *color++;
       vertices[i].a         = *color++;
    }
-   rsxAddressToOffset(&vertices[rsx->texture_vert_idx].x,
+   rsxAddressToOffset(&vertices[0].x,
          &rsx->pos_offset[RSX_SHADER_STOCK_BLEND]);
-   rsxAddressToOffset(&vertices[rsx->texture_vert_idx].u,
+   rsxAddressToOffset(&vertices[0].u,
          &rsx->uv_offset[RSX_SHADER_STOCK_BLEND]);
-   rsxAddressToOffset(&vertices[rsx->texture_vert_idx].r,
+   rsxAddressToOffset(&vertices[0].r,
          &rsx->col_offset[RSX_SHADER_STOCK_BLEND]);
    rsx->texture_vert_idx  = end_vert_idx;
 
@@ -674,6 +681,7 @@ static void *rsx_font_init(void *data,
 
    font->vertices           = (rsx_vertex_t *)rsxMemalign(128,
          sizeof(rsx_vertex_t) * RSX_MAX_FONT_VERTICES);
+   font->vert_idx           = 0;
    font->rsx->font_vert_idx = 0;
 
    font->tex_width          = font->atlas->width;
@@ -741,56 +749,70 @@ static void rsx_font_draw_vertices(
    const float *tex_coord           = coords->tex_coord;
    const float *color               = coords->color;
 
+   unsigned remaining = coords->vertices;
+
    if (font->atlas->dirty)
    {
       rsx_font_upload_atlas(rsx, font);
       font->atlas->dirty            = false;
    }
 
-   end_vert_idx                     = rsx->font_vert_idx + coords->vertices;
-   if (end_vert_idx > RSX_MAX_FONT_VERTICES)
+   const unsigned max_chunk = RSX_MAX_FONT_VERTICES; /* 2730 * 6, triangle/glyph aligned */
+
+   while (remaining > 0)
    {
-      rsx->font_vert_idx      = 0;
-      end_vert_idx                  = rsx->font_vert_idx + coords->vertices;
+      unsigned chunk = remaining;
+      if (chunk > max_chunk)
+         chunk = max_chunk;
+
+      end_vert_idx = font->vert_idx + (int)chunk;
+      if (end_vert_idx > RSX_MAX_FONT_VERTICES)
+      {
+         /* Cross-frame per-font ring: drain GPU only on wrap before reusing slot 0. */
+         rsx_wait_rsx_idle(rsx->context);
+         font->vert_idx = 0;
+         end_vert_idx   = (int)chunk;
+      }
+
+      vertices = &font->vertices[font->vert_idx];
+
+      for (i = 0; i < (int)chunk; i++)
+      {
+         vertices[i].x = *vertex++;
+         vertices[i].y = *vertex++;
+         vertices[i].u = *tex_coord++;
+         vertices[i].v = *tex_coord++;
+         vertices[i].r = *color++;
+         vertices[i].g = *color++;
+         vertices[i].b = *color++;
+         vertices[i].a = *color++;
+      }
+
+      rsxAddressToOffset(&vertices[0].x, &font->pos_offset);
+      rsxAddressToOffset(&vertices[0].u, &font->uv_offset);
+      rsxAddressToOffset(&vertices[0].r, &font->col_offset);
+      font->vert_idx = end_vert_idx;
+
+      rsxBindVertexArrayAttrib(rsx->context, font->pos_index->index, 0,
+            font->pos_offset, sizeof(rsx_vertex_t), 2,
+            GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+      rsxBindVertexArrayAttrib(rsx->context, font->uv_index->index, 0,
+            font->uv_offset, sizeof(rsx_vertex_t), 2,
+            GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+      rsxBindVertexArrayAttrib(rsx->context, font->col_index->index, 0,
+            font->col_offset, sizeof(rsx_vertex_t), 4,
+            GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+
+      rsxLoadVertexProgram(rsx->context, font->vpo, font->vp_ucode);
+      rsxSetVertexProgramParameter(rsx->context, font->vpo,
+            font->proj_matrix, (float *)&rsx->mvp_no_rot);
+      rsxLoadFragmentProgramLocation(rsx->context, font->fpo,
+            font->fp_offset, GCM_LOCATION_RSX);
+
+      rsxClearSurface(rsx->context, GCM_CLEAR_Z);
+      rsxDrawVertexArray(rsx->context, GCM_TYPE_TRIANGLES, 0, chunk);
+      remaining -= chunk;
    }
-
-   vertices = &font->vertices[rsx->font_vert_idx];
-
-   for (i = rsx->font_vert_idx; i < end_vert_idx; i++)
-   {
-      vertices[i].x = *vertex++;
-      vertices[i].y = *vertex++;
-      vertices[i].u = *tex_coord++;
-      vertices[i].v = *tex_coord++;
-      vertices[i].r = *color++;
-      vertices[i].g = *color++;
-      vertices[i].b = *color++;
-      vertices[i].a = *color++;
-   }
-
-   rsxAddressToOffset(&vertices[rsx->font_vert_idx].x, &font->pos_offset);
-   rsxAddressToOffset(&vertices[rsx->font_vert_idx].u, &font->uv_offset);
-   rsxAddressToOffset(&vertices[rsx->font_vert_idx].r, &font->col_offset);
-   rsx->font_vert_idx = end_vert_idx;
-
-   rsxBindVertexArrayAttrib(rsx->context, font->pos_index->index, 0,
-         font->pos_offset, sizeof(rsx_vertex_t), 2,
-         GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-   rsxBindVertexArrayAttrib(rsx->context, font->uv_index->index, 0,
-         font->uv_offset, sizeof(rsx_vertex_t), 2,
-         GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-   rsxBindVertexArrayAttrib(rsx->context, font->col_index->index, 0,
-         font->col_offset, sizeof(rsx_vertex_t), 4,
-         GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-
-   rsxLoadVertexProgram(rsx->context, font->vpo, font->vp_ucode);
-   rsxSetVertexProgramParameter(rsx->context, font->vpo,
-         font->proj_matrix, (float *)&rsx->mvp_no_rot);
-   rsxLoadFragmentProgramLocation(rsx->context, font->fpo,
-         font->fp_offset, GCM_LOCATION_RSX);
-
-   rsxClearSurface(rsx->context, GCM_CLEAR_Z);
-   rsxDrawVertexArray(rsx->context, GCM_TYPE_TRIANGLES, 0, coords->vertices);
 }
 
 static void rsx_font_render_line(rsx_t *rsx,
@@ -1075,7 +1097,6 @@ static void rsx_font_render_msg(
       rsx_set_viewport(rsx, width, height, false, true);
       rsx_menu_scissor_restore(rsx);
    }
-   rsx->font_vert_idx = 0;
 }
 
 static const struct font_glyph *rsx_font_get_glyph(
@@ -1107,7 +1128,6 @@ static void rsx_font_flush_block(unsigned width, unsigned height,
    rsxSetBlendEnable(rsx->context, GCM_FALSE);
    rsx_set_viewport(rsx, width, height, false, true);
    rsx_menu_scissor_restore(rsx);
-   font->rsx->font_vert_idx = 0;
 }
 
 static void rsx_font_bind_block(void *data, void *userdata)
@@ -1141,15 +1161,28 @@ static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    u8 *texbuffer;
    u32 mag_filter, min_filter;
    const u8 *data         = (u8*)frame;
+   u32 needed             = height * pitch;
 
-   if (!texture->data)
+   if (!texture->data || needed > texture->alloc_size)
    {
-      texture->data       = (u32*)rsxMemalign(128, texture->height * pitch);
+      u32 alloc_bytes     = MAX(needed, (u32)(texture->height * pitch));
+      if (texture->data)
+      {
+         if (rsx && rsx->context)
+            rsx_wait_rsx_idle(rsx->context);
+         rsxFree(texture->data);
+         texture->data       = NULL;
+         texture->alloc_size = 0;
+      }
+      texture->data       = (u32*)rsxMemalign(128, alloc_bytes);
+      if (!texture->data)
+         return;
+      texture->alloc_size = alloc_bytes;
       rsxAddressToOffset(texture->data, &texture->offset);
    }
 
    texbuffer              = (u8*)texture->data;
-   memcpy(texbuffer, data, height * pitch);
+   memcpy(texbuffer, data, needed);
 
    texture->tex.format    = (rgb32
                             ? GCM_TEXTURE_FORMAT_A8R8G8B8 :
@@ -1640,7 +1673,10 @@ static void* rsx_init(const video_info_t* video,
    rsx_init_shader(rsx);
    rsx_init_vertices(rsx);
 
-   rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1);
+   rsx->vsync                = video->vsync;
+   rsx->flip_vsync_mode      = video->vsync;
+   gcmSetFlipMode(video->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
+   rsx->flip_pending         = (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0);
 
    rsx->vp.x                 = 0;
    rsx->vp.y                 = 0;
@@ -1650,7 +1686,6 @@ static void* rsx_init(const video_info_t* video,
    rsx->vp.full_height       = rsx->height;
    rsx->rgb32                = video->rgb32;
    rsx->smooth               = video->smooth;
-   rsx->vsync                = video->vsync;
    video_driver_set_output_size(rsx->vp.width, rsx->vp.height);
    rsx_set_viewport(rsx, rsx->vp.width, rsx->vp.height, false, true);
 
@@ -1704,7 +1739,13 @@ static uintptr_t rsx_load_texture_internal(void *video_data, void *data,
    rsx_texture_t *texture         = (rsx_texture_t *)malloc(sizeof(rsx_texture_t));
    texture->width                 = image->width;
    texture->height                = image->height;
-   texture->data                  = (u32*)rsxMemalign(128, (image->height * image->width*4));
+   texture->alloc_size            = image->height * image->width * 4;
+   texture->data                  = (u32*)rsxMemalign(128, texture->alloc_size);
+   if (!texture->data)
+   {
+      free(texture);
+      return 0;
+   }
    rsxAddressToOffset(texture->data, &texture->offset);
    rsx_load_texture_data(rsx, texture, image->pixels, image->width, image->height, image->width*4, true, false, filter_type);
 
@@ -1996,53 +2037,54 @@ static void rsx_draw_vertices(rsx_t* rsx)
    int end_vert_idx            = rsx->vert_idx + 4;
    if (end_vert_idx > RSX_MAX_VERTICES)
    {
+      rsx_wait_rsx_idle(rsx->context);
       rsx->vert_idx            = 0;
-      end_vert_idx             = rsx->vert_idx + 4;
+      end_vert_idx             = 4;
    }
-   vertices                    = &rsx->vertices[rsx->vert_idx];
+   vertices      = &rsx->vertices[rsx->vert_idx];
 
-   vertices[rsx->vert_idx+0].x = 0.0f;
-   vertices[rsx->vert_idx+0].y = 0.0f;
-   vertices[rsx->vert_idx+0].u = 0.0f;
-   vertices[rsx->vert_idx+0].v = 1.0f;
-   vertices[rsx->vert_idx+0].r = 1.0f;
-   vertices[rsx->vert_idx+0].g = 1.0f;
-   vertices[rsx->vert_idx+0].b = 1.0f;
-   vertices[rsx->vert_idx+0].a = 1.0f;
+   vertices[0].x = 0.0f;
+   vertices[0].y = 0.0f;
+   vertices[0].u = 0.0f;
+   vertices[0].v = 1.0f;
+   vertices[0].r = 1.0f;
+   vertices[0].g = 1.0f;
+   vertices[0].b = 1.0f;
+   vertices[0].a = 1.0f;
 
-   vertices[rsx->vert_idx+1].x = 1.0f;
-   vertices[rsx->vert_idx+1].y = 0.0f;
-   vertices[rsx->vert_idx+1].u = 1.0f;
-   vertices[rsx->vert_idx+1].v = 1.0f;
-   vertices[rsx->vert_idx+1].r = 1.0f;
-   vertices[rsx->vert_idx+1].g = 1.0f;
-   vertices[rsx->vert_idx+1].b = 1.0f;
-   vertices[rsx->vert_idx+1].a = 1.0f;
+   vertices[1].x = 1.0f;
+   vertices[1].y = 0.0f;
+   vertices[1].u = 1.0f;
+   vertices[1].v = 1.0f;
+   vertices[1].r = 1.0f;
+   vertices[1].g = 1.0f;
+   vertices[1].b = 1.0f;
+   vertices[1].a = 1.0f;
 
-   vertices[rsx->vert_idx+2].x = 0.0f;
-   vertices[rsx->vert_idx+2].y = 1.0f;
-   vertices[rsx->vert_idx+2].u = 0.0f;
-   vertices[rsx->vert_idx+2].v = 0.0f;
-   vertices[rsx->vert_idx+2].r = 1.0f;
-   vertices[rsx->vert_idx+2].g = 1.0f;
-   vertices[rsx->vert_idx+2].b = 1.0f;
-   vertices[rsx->vert_idx+2].a = 1.0f;
+   vertices[2].x = 0.0f;
+   vertices[2].y = 1.0f;
+   vertices[2].u = 0.0f;
+   vertices[2].v = 0.0f;
+   vertices[2].r = 1.0f;
+   vertices[2].g = 1.0f;
+   vertices[2].b = 1.0f;
+   vertices[2].a = 1.0f;
 
-   vertices[rsx->vert_idx+3].x = 1.0f;
-   vertices[rsx->vert_idx+3].y = 1.0f;
-   vertices[rsx->vert_idx+3].u = 1.0f;
-   vertices[rsx->vert_idx+3].v = 0.0f;
-   vertices[rsx->vert_idx+3].r = 1.0f;
-   vertices[rsx->vert_idx+3].g = 1.0f;
-   vertices[rsx->vert_idx+3].b = 1.0f;
-   vertices[rsx->vert_idx+3].a = 1.0f;
+   vertices[3].x = 1.0f;
+   vertices[3].y = 1.0f;
+   vertices[3].u = 1.0f;
+   vertices[3].v = 0.0f;
+   vertices[3].r = 1.0f;
+   vertices[3].g = 1.0f;
+   vertices[3].b = 1.0f;
+   vertices[3].a = 1.0f;
 
    unsigned sid = (rsx->crt_shader_active && rsx->fp_buffer[RSX_SHADER_CRT_EASYMODE])
       ? RSX_SHADER_CRT_EASYMODE : RSX_SHADER_MENU;
 
-   rsxAddressToOffset(&vertices[rsx->vert_idx].x, &rsx->pos_offset[sid]);
-   rsxAddressToOffset(&vertices[rsx->vert_idx].u, &rsx->uv_offset[sid]);
-   rsxAddressToOffset(&vertices[rsx->vert_idx].r, &rsx->col_offset[sid]);
+   rsxAddressToOffset(&vertices[0].x, &rsx->pos_offset[sid]);
+   rsxAddressToOffset(&vertices[0].u, &rsx->uv_offset[sid]);
+   rsxAddressToOffset(&vertices[0].r, &rsx->col_offset[sid]);
    rsx->vert_idx               = end_vert_idx;
 
    rsxBindVertexArrayAttrib(rsx->context, rsx->pos_index[sid]->index, 0,
@@ -2078,50 +2120,51 @@ static void rsx_draw_menu_vertices(rsx_t* rsx)
    int end_vert_idx            = rsx->vert_idx + 4;
    if (end_vert_idx > RSX_MAX_VERTICES)
    {
+      rsx_wait_rsx_idle(rsx->context);
       rsx->vert_idx            = 0;
-      end_vert_idx             = rsx->vert_idx + 4;
+      end_vert_idx             = 4;
    }
-   vertices                    = &rsx->vertices[rsx->vert_idx];
+   vertices      = &rsx->vertices[rsx->vert_idx];
 
-   vertices[rsx->vert_idx+0].x = 0.0f;
-   vertices[rsx->vert_idx+0].y = 0.0f;
-   vertices[rsx->vert_idx+0].u = 0.0f;
-   vertices[rsx->vert_idx+0].v = 1.0f;
-   vertices[rsx->vert_idx+0].r = 1.0f;
-   vertices[rsx->vert_idx+0].g = 1.0f;
-   vertices[rsx->vert_idx+0].b = 1.0f;
-   vertices[rsx->vert_idx+0].a = rsx->menu_texture_alpha;
+   vertices[0].x = 0.0f;
+   vertices[0].y = 0.0f;
+   vertices[0].u = 0.0f;
+   vertices[0].v = 1.0f;
+   vertices[0].r = 1.0f;
+   vertices[0].g = 1.0f;
+   vertices[0].b = 1.0f;
+   vertices[0].a = rsx->menu_texture_alpha;
 
-   vertices[rsx->vert_idx+1].x = 1.0f;
-   vertices[rsx->vert_idx+1].y = 0.0f;
-   vertices[rsx->vert_idx+1].u = 1.0f;
-   vertices[rsx->vert_idx+1].v = 1.0f;
-   vertices[rsx->vert_idx+1].r = 1.0f;
-   vertices[rsx->vert_idx+1].g = 1.0f;
-   vertices[rsx->vert_idx+1].b = 1.0f;
-   vertices[rsx->vert_idx+1].a = rsx->menu_texture_alpha;
+   vertices[1].x = 1.0f;
+   vertices[1].y = 0.0f;
+   vertices[1].u = 1.0f;
+   vertices[1].v = 1.0f;
+   vertices[1].r = 1.0f;
+   vertices[1].g = 1.0f;
+   vertices[1].b = 1.0f;
+   vertices[1].a = rsx->menu_texture_alpha;
 
-   vertices[rsx->vert_idx+2].x = 0.0f;
-   vertices[rsx->vert_idx+2].y = 1.0f;
-   vertices[rsx->vert_idx+2].u = 0.0f;
-   vertices[rsx->vert_idx+2].v = 0.0f;
-   vertices[rsx->vert_idx+2].r = 1.0f;
-   vertices[rsx->vert_idx+2].g = 1.0f;
-   vertices[rsx->vert_idx+2].b = 1.0f;
-   vertices[rsx->vert_idx+2].a = rsx->menu_texture_alpha;
+   vertices[2].x = 0.0f;
+   vertices[2].y = 1.0f;
+   vertices[2].u = 0.0f;
+   vertices[2].v = 0.0f;
+   vertices[2].r = 1.0f;
+   vertices[2].g = 1.0f;
+   vertices[2].b = 1.0f;
+   vertices[2].a = rsx->menu_texture_alpha;
 
-   vertices[rsx->vert_idx+3].x = 1.0f;
-   vertices[rsx->vert_idx+3].y = 1.0f;
-   vertices[rsx->vert_idx+3].u = 1.0f;
-   vertices[rsx->vert_idx+3].v = 0.0f;
-   vertices[rsx->vert_idx+3].r = 1.0f;
-   vertices[rsx->vert_idx+3].g = 1.0f;
-   vertices[rsx->vert_idx+3].b = 1.0f;
-   vertices[rsx->vert_idx+3].a = rsx->menu_texture_alpha;
+   vertices[3].x = 1.0f;
+   vertices[3].y = 1.0f;
+   vertices[3].u = 1.0f;
+   vertices[3].v = 0.0f;
+   vertices[3].r = 1.0f;
+   vertices[3].g = 1.0f;
+   vertices[3].b = 1.0f;
+   vertices[3].a = rsx->menu_texture_alpha;
 
-   rsxAddressToOffset(&vertices[rsx->vert_idx].x, &rsx->pos_offset[RSX_SHADER_STOCK_BLEND]);
-   rsxAddressToOffset(&vertices[rsx->vert_idx].u, &rsx->uv_offset[RSX_SHADER_STOCK_BLEND]);
-   rsxAddressToOffset(&vertices[rsx->vert_idx].r, &rsx->col_offset[RSX_SHADER_STOCK_BLEND]);
+   rsxAddressToOffset(&vertices[0].x, &rsx->pos_offset[RSX_SHADER_STOCK_BLEND]);
+   rsxAddressToOffset(&vertices[0].u, &rsx->uv_offset[RSX_SHADER_STOCK_BLEND]);
+   rsxAddressToOffset(&vertices[0].r, &rsx->col_offset[RSX_SHADER_STOCK_BLEND]);
    rsx->vert_idx               = end_vert_idx;
 
    rsxBindVertexArrayAttrib(rsx->context, rsx->pos_index[RSX_SHADER_STOCK_BLEND]->index, 0,
@@ -2357,9 +2400,25 @@ static void rsx_update_screen(rsx_t* gcm)
       gcm->nextBuffer    = gcm->currentBuffer;
    }
 
-   rsx_flip(gcm->context, buffer->id);
-   if (gcm->vsync)
+   if (gcm->vsync != gcm->flip_vsync_mode)
+   {
+      gcmSetFlipMode(gcm->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
+      gcm->flip_vsync_mode = gcm->vsync;
+   }
+
+   /* Always complete & reset the prior flip before issuing the next gcmSetFlip,
+    * even when video_vsync is false (HSYNC mode); otherwise gcmSetFlip fails
+    * with busy status, drops frames, and lets PPU overwrite in-flight buffers. */
+   if (gcm->flip_pending)
+   {
       rsx_wait_flip();
+      gcm->flip_pending = false;
+   }
+
+   if (rsx_flip(gcm->context, buffer->id))
+      gcm->flip_pending = true;
+   else
+      rsxFlushBuffer(gcm->context);
    rsxSetSurface(gcm->context, &gcm->surface[gcm->nextBuffer]);
 #ifdef HAVE_SYSUTILS
    cellSysutilCheckCallback();
@@ -2384,7 +2443,9 @@ static bool rsx_frame(void* data, const void* frame,
 #endif
    bool draw                        = false;
 
-   if (gcm->should_resize)
+   bool did_resize = gcm->should_resize;
+
+   if (did_resize)
       rsx_update_viewport(gcm);
 
    vp.min                           = 0.0f;
@@ -2402,6 +2463,20 @@ static bool rsx_frame(void* data, const void* frame,
    vp.offset[2]                     = (vp.max + vp.min) * 0.5f;
    vp.offset[3]                     = 0.0f;
    rsxSetViewport(gcm->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
+   if (did_resize)
+   {
+      unsigned i;
+      for (i = 0; i < 8; i++)
+         rsxSetViewportClip(gcm->context, i, gcm->width, gcm->height);
+   }
+   {
+      int sx = MAX((int)vp.x, 0);
+      int sy = MAX((int)vp.y, 0);
+      int sw = MIN((int)vp.w, (int)gcm->width  - sx);
+      int sh = MIN((int)vp.h, (int)gcm->height - sy);
+      if (sw > 0 && sh > 0)
+         rsxSetScissor(gcm->context, (u16)sx, (u16)sy, (u16)sw, (u16)sh);
+   }
 
    if (frame && width && height)
    {
@@ -2426,6 +2501,7 @@ static bool rsx_frame(void* data, const void* frame,
 #ifdef HAVE_MENU
    if (gcm->menu_frame_enable && menu_is_alive)
    {
+      rsx_menu_scissor_restore(gcm);
       menu_driver_frame(menu_is_alive, video_info);
       if (gcm->menu_texture.data)
       {
@@ -2467,9 +2543,6 @@ static bool rsx_frame(void* data, const void* frame,
       rsx_update_screen(gcm);
       rsx_clear_surface(gcm);
    }
-   gcm->vert_idx         = 0;
-   gcm->texture_vert_idx = 0;
-   gcm->font_vert_idx    = 0;
 
    return true;
 }
@@ -2496,8 +2569,18 @@ static void rsx_free(void* data)
 
    if (gcm->context)
    {
+      if (gcm->flip_pending)
+      {
+         int tries = 500; /* <= 100 ms bounded CPU wait so exit never deadlocks */
+         while (gcmGetFlipStatus() != 0 && --tries > 0)
+            usleep(200);
+         gcmResetFlipStatus();
+         gcm->flip_pending = false;
+      }
       rsxClearSurface(gcm->context, GCM_CLEAR_Z);
-      gcmSetWaitFlip(gcm->context);
+      /* Do NOT issue gcmSetWaitFlip() here: rsx_update_screen() already waits
+       * for the last flip, so queuing another wait without a pending flip
+       * deadlocks the RSX command processor and hangs exit/webMAN quit. */
       rsx_wait_rsx_idle(gcm->context);
    }
 
@@ -2688,9 +2771,10 @@ static uintptr_t rsx_load_texture_compressed(void *video_data,
    for (i = 0; i < tc->num_mips; i++)
       total += tc->mips[i].size;
 
-   texture->width  = tc->mips[0].width;
-   texture->height = tc->mips[0].height;
-   texture->data   = (u32*)rsxMemalign(128, total);
+   texture->width      = tc->mips[0].width;
+   texture->height     = tc->mips[0].height;
+   texture->alloc_size = (u32)total;
+   texture->data       = (u32*)rsxMemalign(128, total);
    if (!texture->data)
    {
       free(texture);
