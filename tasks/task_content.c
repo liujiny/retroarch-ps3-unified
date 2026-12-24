@@ -1478,7 +1478,19 @@ static bool content_file_load(
          /* If this is the first item of content,
           * get content type */
          if (i == 0)
+         {
             first_content_type = path_is_media_type(content_path);
+#if defined(__PSL1GHT__) && defined(HAVE_PS3_USB_DRIVES)
+            /* Release NTFS/exFAT XDR caches before loading an internal/FAT32 ROM
+             * so memory-heavy cores (e.g. CV1000 ddpdfk) keep maximum XDR headroom. */
+            if (strncmp(content_path, "/ntfs", 5) != 0
+                  && strncmp(content_path, "/exfat", 6) != 0)
+            {
+               extern void ps3_usb_drives_unmount(void);
+               ps3_usb_drives_unmount();
+            }
+#endif
+         }
 
          /* Apply any file-type-specific content
           * handling overrides */

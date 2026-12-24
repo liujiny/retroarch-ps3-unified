@@ -297,6 +297,7 @@ typedef struct
 } rsx_font_t;
 
 static void rsx_wait_rsx_idle(gcmContextData *context);
+static void rsx_clear_surface(rsx_t* rsx);
 
 static const float rsx_vertexes[8] = {
    0, 0,
@@ -1183,7 +1184,10 @@ static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
       }
       texture->data       = (u32*)rsxMemalign(128, alloc_bytes);
       if (!texture->data)
+      {
+         RARCH_ERR("[RSX] rsx_load_texture_data: rsxMemalign(%u) failed.\n", alloc_bytes);
          return;
+      }
       texture->alloc_size = alloc_bytes;
       rsxAddressToOffset(texture->data, &texture->offset);
    }
@@ -1372,21 +1376,50 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
 
 #define GCM_LABEL_INDEX		255
 
+static u32 rsx_idle_serial;
+static gcmContextData *ps3_rsx_saved_context = NULL;
+
 /* Wait until the RSX is past everything issued. Each wait uses a unique
  * serial: with a constant value, the label left by the previous wait would
  * end subsequent waits immediately while the RSX is still reading memory. */
 static void rsx_wait_rsx_idle(gcmContextData *context)
 {
-   static u32 serial;
    volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
-   if (!serial)
+   if (!rsx_idle_serial)
       *label = 0;
-   if (!++serial)
-      serial = 1;
-   rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, serial);
+   if (!++rsx_idle_serial)
+      rsx_idle_serial = 1;
+   rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, rsx_idle_serial);
    rsxFlushBuffer(context);
-   while (*label != serial)
+   while (*label != rsx_idle_serial)
       usleep(30);
+}
+
+void ps3_rsx_drain_before_exitspawn(void)
+{
+   if (!ps3_rsx_saved_context)
+      return;
+   {
+      int tries = 500; /* <= 100 ms bounded flip drain */
+      while (gcmGetFlipStatus() != 0 && --tries > 0)
+         usleep(200);
+      gcmResetFlipStatus();
+   }
+   {
+      volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
+      if (label)
+      {
+         int tries = 16667; /* <= 500 ms bounded GPU idle drain */
+         if (!rsx_idle_serial)
+            *label = 0;
+         if (!++rsx_idle_serial)
+            rsx_idle_serial = 1;
+         rsxSetWriteBackendLabel(ps3_rsx_saved_context, GCM_LABEL_INDEX, rsx_idle_serial);
+         rsxFlushBuffer(ps3_rsx_saved_context);
+         while (*label != rsx_idle_serial && --tries > 0)
+            usleep(30);
+      }
+   }
 }
 
 static void rsx_wait_flip(void)
@@ -1398,9 +1431,7 @@ static void rsx_wait_flip(void)
 
 gcmContextData *ps3_rsx_ensure_context(void)
 {
-   static gcmContextData *saved_context = NULL;
-
-   if (!saved_context)
+   if (!ps3_rsx_saved_context)
    {
       /* Allocate a 1MB-aligned buffer to be our shared I/O memory with the RSX. */
       void *host_addr = memalign(1024*1024, HOST_SIZE);
@@ -1413,13 +1444,13 @@ gcmContextData *ps3_rsx_ensure_context(void)
 #ifdef NV40TCL_RENDER_ENABLE
       /* There was an API breakage on 2020-07-10, let's
        * workaround this by using one of the new defines */
-      rsxInit(&saved_context, CB_SIZE, HOST_SIZE, host_addr);
+      rsxInit(&ps3_rsx_saved_context, CB_SIZE, HOST_SIZE, host_addr);
 #else
-      saved_context = rsxInit(CB_SIZE, HOST_SIZE, host_addr);
+      ps3_rsx_saved_context = rsxInit(CB_SIZE, HOST_SIZE, host_addr);
 #endif
    }
 
-   return saved_context;
+   return ps3_rsx_saved_context;
 }
 
 static gcmContextData *rsx_init_screen(rsx_t* gcm)
@@ -1666,14 +1697,16 @@ static void* rsx_init(const video_info_t* video,
 
    for (i = 0; i < RSX_MAX_BUFFERS; i++)
    {
-      rsx_make_buffer(&rsx->buffers[i], rsx->width, rsx->height, i);
+      if (!rsx_make_buffer(&rsx->buffers[i], rsx->width, rsx->height, i))
+         RARCH_ERR("[RSX] Failed to allocate display buffer %d (%ux%u).\n", i, rsx->width, rsx->height);
       rsx_init_render_target(rsx, &rsx->buffers[i], i);
    }
 
 #if defined(HAVE_MENU_BUFFER)
    for (i = 0; i < RSX_MAX_MENU_BUFFERS; i++)
    {
-      rsx_make_buffer(&rsx->menuBuffers[i], rsx->width, rsx->height, i+RSX_MAX_BUFFERS);
+      if (!rsx_make_buffer(&rsx->menuBuffers[i], rsx->width, rsx->height, i+RSX_MAX_BUFFERS))
+         RARCH_ERR("[RSX] Failed to allocate menu buffer %d (%ux%u).\n", i, rsx->width, rsx->height);
       rsx_init_render_target(rsx, &rsx->menuBuffers[i], i+RSX_MAX_BUFFERS);
    }
 #endif
@@ -1695,6 +1728,15 @@ static void* rsx_init(const video_info_t* video,
    rsx->flip_vsync_mode      = video->vsync;
    gcmSetFlipMode(video->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
    rsx->flip_pending         = (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0);
+   if (!rsx->flip_pending)
+      RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
+
+   /* Explicitly bind initial render target surface[0] and clean raster state
+    * so Frame 1 draws to a valid surface even across exitspawn transitions. */
+   rsxSetSurface(rsx->context, &rsx->surface[0]);
+   rsxSetBlendEnable(rsx->context, GCM_FALSE);
+   rsxSetDepthTestEnable(rsx->context, GCM_FALSE);
+   rsx_clear_surface(rsx);
 
    rsx->vp.x                 = 0;
    rsx->vp.y                 = 0;
@@ -2688,7 +2730,17 @@ static void rsx_set_texture_enable(void* data, bool state, bool full_screen)
 {
    rsx_t* gcm = (rsx_t*)data;
    if (gcm)
+   {
+      bool changed = (gcm->menu_frame_enable != state);
       gcm->menu_frame_enable = state;
+      if (changed && gcm->context)
+      {
+#if defined(HAVE_MENU_BUFFER)
+         int idx = state ? (RSX_MAX_BUFFERS + gcm->menuBuffer) : gcm->currentBuffer;
+         rsxSetSurface(gcm->context, &gcm->surface[idx]);
+#endif
+      }
+   }
 }
 
 static void rsx_set_rotation(void* data, unsigned rotation)

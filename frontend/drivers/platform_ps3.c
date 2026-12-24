@@ -302,10 +302,30 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
    multiman_detected = (argc && argv) && ps3_started_by_multiman(*argc, argv);
 #endif
 #ifdef HAVE_PS3_USB_DRIVES
-   /* Mount NTFS and exFAT USB drives read-only before content loads */
-   ps3_usb_drives_scan();
-   ps3_usb_drives_log_list();
-   ps3_usb_drives_log = ps3_usb_drives_say;
+   {
+      /* If launching a ROM directly from internal HDD / FAT32 USB, skip
+       * mounting NTFS/exFAT at boot to preserve XDR headroom for CV1000
+       * (e.g. ddpdfk 16 MiB RAM + 128 EPIC12 slabs). Opening Load Content
+       * in the menu rescans and mounts NTFS/exFAT drives on demand. */
+      bool skip_boot_usb_mount = false;
+      if (params && argc && *argc > 1 && argv && argv[1] && *argv[1]
+#ifdef HAVE_NETWORKING
+            && !string_is_equal(argv[1], "-H") && !string_is_equal(argv[1], "-C")
+#endif
+         )
+      {
+         if (strncmp(argv[1], "/ntfs", 5) != 0 && strncmp(argv[1], "/exfat", 6) != 0)
+            skip_boot_usb_mount = true;
+      }
+      if (!skip_boot_usb_mount)
+      {
+         ps3_usb_drives_scan();
+         ps3_usb_drives_log_list();
+      }
+      else
+         RARCH_LOG("[USB] Skipping NTFS/exFAT boot mount for internal/FAT32 launch to preserve XDR.\n");
+      ps3_usb_drives_log = ps3_usb_drives_say;
+   }
 #endif
 #ifdef HAVE_MULTIMAN
    if (multiman_detected)
@@ -519,6 +539,15 @@ static int frontend_ps3_exec_exitspawn(const char *path,
 #if defined(HAVE_PS3_USB_DRIVES) && !defined(IS_SALAMANDER)
    /* The next process mounts the drives again */
    ps3_usb_drives_unmount();
+#endif
+#if defined(__PSL1GHT__) && !defined(IS_SALAMANDER)
+   {
+      /* Drain any pending RSX flip and queued commands before exitspawn
+       * hands the GPU over to the next SELF process (RetroArch calls
+       * frontend_driver_exitspawn() before driver_uninit/rsx_free). */
+      extern void ps3_rsx_drain_before_exitspawn(void);
+      ps3_rsx_drain_before_exitspawn();
+   }
 #endif
 
 #ifndef __PSL1GHT__

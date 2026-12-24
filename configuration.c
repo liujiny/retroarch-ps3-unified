@@ -7561,7 +7561,9 @@ static void config_write_kept(void)
       if (config_get_entry_list_head(kept, &entry))
          do
          {
-            if (entry.key && entry.value && config_get_entry(conf, entry.key))
+            if (entry.key && entry.value
+                  && (config_get_entry(conf, entry.key)
+                     || string_is_equal(entry.key, "video_rsx_crt")))
             {
                config_set_string(conf, entry.key, entry.value);
                written++;
