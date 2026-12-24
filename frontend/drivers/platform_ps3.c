@@ -50,6 +50,9 @@
 #include "../../file_path_special.h"
 #include "../../paths.h"
 #include "../../verbosity.h"
+#ifndef IS_SALAMANDER
+#include "../../core_info.h"
+#endif
 
 #if !defined(IS_SALAMANDER) && defined(HAVE_NETWORKING)
 #include "../../network/netplay/netplay.h"
@@ -81,6 +84,12 @@ static bool multiman_detected  = false;
 
 #ifndef IS_SALAMANDER
 static enum frontend_fork ps3_fork_mode = FRONTEND_FORK_NONE;
+static char ps3_boot_self_path[PATH_MAX_LENGTH];
+
+const char *frontend_ps3_get_self_path(void)
+{
+   return ps3_boot_self_path[0] ? ps3_boot_self_path : NULL;
+}
 
 static void frontend_ps3_shutdown(bool unused)
 {
@@ -226,6 +235,15 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
 #ifdef __PSL1GHT__
    use_app_path(content_info_path);
 #ifndef IS_SALAMANDER
+   /* Capture the real running .self path from argv[0] before
+    * content_load_init_wrap() replaces argv[0] with "retroarch".
+    * Setting RARCH_PATH_CORE early also ensures retroarch_main_init()
+    * uses the true core rather than a stale retroarch-salamander.cfg. */
+   if (argc && *argc >= 1 && argv && argv[0] && *argv[0] && path_is_valid(argv[0]))
+   {
+      strlcpy(ps3_boot_self_path, argv[0], sizeof(ps3_boot_self_path));
+      path_set(RARCH_PATH_CORE, ps3_boot_self_path);
+   }
    if (params && *argc > 1 && (argv[1] && *argv[1]))
 #ifdef HAVE_NETWORKING
    if (!string_is_equal(argv[1], "-H") && !string_is_equal(argv[1], "-C"))
@@ -626,16 +644,19 @@ static int frontend_ps3_parse_drive_list(void *data, bool load_content)
 static void frontend_ps3_process_args(int *argc, char *argv[])
 {
 #ifndef IS_SALAMANDER
-   /* A big hack: sometimes Salamander doesn't save the new core
-    * it loads on first boot, so we make sure
-    * active core path is set here. */
+   /* Always restore the real running .self path captured at startup
+    * (content_load_init_wrap() replaces argv[0] with "retroarch") and
+    * refresh current core_info so history entries record the true core. */
+   const char *self_path = NULL;
+   if (ps3_boot_self_path[0] && path_is_valid(ps3_boot_self_path))
+      self_path = ps3_boot_self_path;
+   else if (argc && *argc >= 1 && argv && argv[0] && *argv[0] && path_is_valid(argv[0]))
+      self_path = argv[0];
 
-   if (*argc >= 1)
+   if (self_path)
    {
-      char path[PATH_MAX_LENGTH] = {0};
-      strlcpy(path, argv[0], sizeof(path));
-      if (path_is_valid(path))
-         path_set(RARCH_PATH_CORE, path);
+      path_set(RARCH_PATH_CORE, self_path);
+      core_info_load(self_path);
    }
 #endif
 }

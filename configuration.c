@@ -9989,6 +9989,23 @@ void config_load_file_salamander(void)
    char config_path[PATH_MAX_LENGTH];
    config_file_t *config = NULL;
 
+#if (defined(__PS3__) || defined(__PSL1GHT__)) && !defined(IS_SALAMANDER)
+   {
+      extern const char *frontend_ps3_get_self_path(void);
+      const char *self_path = frontend_ps3_get_self_path();
+      if (self_path && *self_path)
+      {
+         /* Static PS3 core process already knows its own running .self path;
+          * never overwrite RARCH_PATH_CORE with a stale salamander config. */
+         path_set(RARCH_PATH_CORE, self_path);
+         return;
+      }
+   }
+#endif
+
+   if (!path_is_empty(RARCH_PATH_CORE))
+      return;
+
    config_path[0]   = '\0';
 
    /* Get config file path */

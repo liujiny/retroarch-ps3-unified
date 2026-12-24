@@ -2978,6 +2978,8 @@ bool task_push_load_content_with_new_core_from_menu(
 
    task_push_to_history_list(p_content, true, false, false);
 #else
+   task_push_to_history_list_from_playlist_pre_load_static(
+         fullpath, core_path);
    command_event_cmd_exec(p_content,
          path_get(RARCH_PATH_CONTENT), &content_ctx,
          false);
