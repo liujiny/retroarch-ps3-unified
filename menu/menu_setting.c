@@ -165,7 +165,7 @@ void android_app_set_window_settings(bool notch_write_over,
 #include "../play_feature_delivery/play_feature_delivery.h"
 #endif
 
-#ifdef HAVE_LANGEXTRA
+#if defined(HAVE_LANGEXTRA) && !defined(HAVE_PS3_LANG_CHS_ONLY)
 #include "../intl/progress.h"
 #endif
 
@@ -7587,6 +7587,39 @@ static size_t setting_get_string_representation_android_physical_keyboard(
 #endif
 
 #ifdef HAVE_LANGEXTRA
+#ifdef HAVE_PS3_LANG_CHS_ONLY
+static size_t setting_get_string_representation_uint_user_language(
+      rarch_setting_t *setting,
+      char *s, size_t len)
+{
+   unsigned lang = *msg_hash_get_uint(MSG_HASH_USER_LANGUAGE);
+   (void)setting;
+   if (lang == RETRO_LANGUAGE_CHINESE_SIMPLIFIED)
+      return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_LANG_CHINESE_SIMPLIFIED), len);
+   return strlcpy(s, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_LANG_ENGLISH), len);
+}
+
+static int setting_user_language_chs_toggle(
+      rarch_setting_t *setting, size_t idx, bool wraparound)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   unsigned cur, next;
+   (void)idx;
+   (void)wraparound;
+   if (!setting || !setting->value.target.unsigned_integer)
+      return -1;
+   cur  = *setting->value.target.unsigned_integer;
+   next = (cur == RETRO_LANGUAGE_CHINESE_SIMPLIFIED)
+         ? RETRO_LANGUAGE_ENGLISH
+         : RETRO_LANGUAGE_CHINESE_SIMPLIFIED;
+   msg_hash_set_uint(MSG_HASH_USER_LANGUAGE, next);
+   if (setting->actions && setting->actions->change)
+      setting->actions->change(setting);
+   menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE
+                   | MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return 0;
+}
+#else
 static size_t setting_get_string_representation_uint_user_language(
       rarch_setting_t *setting,
       char *s, size_t len)
@@ -7661,6 +7694,7 @@ static size_t setting_get_string_representation_uint_user_language(
    }
    return _len;
 }
+#endif
 #endif
 
 static size_t setting_get_string_representation_uint_libretro_log_level(
@@ -16958,7 +16992,14 @@ static void settings_build_user(
       SETTINGS_ACTION_SET(left, &(*list)[list_info->index - 1], &setting_uint_action_left_with_refresh)
       SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_uint_action_right_with_refresh)
       SETTINGS_ACTION_SET(repr, &(*list)[list_info->index - 1], &setting_get_string_representation_uint_user_language)
+#ifdef HAVE_PS3_LANG_CHS_ONLY
+      SETTINGS_ACTION_SET(ok,    &(*list)[list_info->index - 1], &setting_user_language_chs_toggle)
+      SETTINGS_ACTION_SET(left,  &(*list)[list_info->index - 1], &setting_user_language_chs_toggle)
+      SETTINGS_ACTION_SET(right, &(*list)[list_info->index - 1], &setting_user_language_chs_toggle)
+      (*list)[list_info->index - 1].ui_type       = ST_UI_TYPE_UINT_SPINBOX;
+#else
       (*list)[list_info->index - 1].ui_type       = ST_UI_TYPE_UINT_COMBOBOX;
+#endif
 #endif
 
 #ifdef HAVE_GAME_AI

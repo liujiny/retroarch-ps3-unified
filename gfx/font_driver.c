@@ -696,7 +696,7 @@ static bool font_init_first(
    return true;
 }
 
-#ifdef HAVE_LANGEXTRA
+#if defined(HAVE_LANGEXTRA) && !defined(HAVE_PS3_LANG_CHS_ONLY)
 /* ASCII:       0xxxxxxx  (c & 0x80) == 0x00
  * other start: 11xxxxxx  (c & 0xC0) == 0xC0
  * other cont:  10xxxxxx  (c & 0xC0) == 0x80
@@ -1141,7 +1141,7 @@ void font_driver_render_msg(void *data, const char *msg, size_t msg_len,
 
    if (renderer && renderer->render_msg)
    {
-#ifdef HAVE_LANGEXTRA
+#if defined(HAVE_LANGEXTRA) && !defined(HAVE_PS3_LANG_CHS_ONLY)
       /* It needs to be this big because of the Statistics text
        * unfortunately */
       unsigned char tmp_buffer[1536];
