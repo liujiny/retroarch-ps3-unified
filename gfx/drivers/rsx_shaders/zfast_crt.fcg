@@ -1,16 +1,16 @@
 /*
-    zfast-crt (PSL1GHT RSX rotation-aware single-tap fast float version)
+    zfast-crt (PSL1GHT RSX rotation-aware single-tap half-precision version)
     Based on zfast_crt by Greg Hogan (SoltanGris42) — GPLv2
     - 1 hardware bilinear tex2D per pixel (Quilez sharp-bilinear subpixel warp)
     - Rotation-aware via output_size.z (1.0 when rotated 90/270 deg, e.g. CV1000)
-    - Brightness-adaptive scanlines + zero-moire 2px MG aperture grille
+    - Half-precision (FP16) color post-processing with direct H0 output
 */
 
 #define BLURSCALEX   0.60
-#define LOWLUMSCAN   0.46
-#define HILUMSCAN    0.16
-#define BRIGHTBOOST  1.16
-#define MASK_DARK    0.16
+#define LOWLUMSCAN   0.46h
+#define HILUMSCAN    0.16h
+#define BRIGHTBOOST  1.16h
+#define MASK_DARK    0.16h
 #define SCAN_CUTOFF  400.0
 
 void main
@@ -19,43 +19,43 @@ void main
   uniform float4 texture_size,
   uniform float4 output_size,
   float2 texcoord : TEXCOORD0,
-  out float4 oColor : COLOR
+  out half4 oColor : COLOR
 )
 {
-  float is_vert      = output_size.z;
-  float2 scr_uv      = (is_vert > 0.5) ? texcoord.yx     : texcoord.xy;
-  float2 scr_tex     = (is_vert > 0.5) ? texture_size.yx : texture_size.xy;
-  float2 inv_scr_tex = (is_vert > 0.5) ? texture_size.wz : texture_size.zw;
+  float2 scr_uv   = texcoord;
+  float4 tex_info = texture_size;
+  if (output_size.z > 0.5)
+  {
+    scr_uv   = texcoord.yx;
+    tex_info = texture_size.yxwz;
+  }
 
   /* Quilez sharp-bilinear warp (relies on GPU GCM_TEXTURE_LINEAR) */
-  float2 p = scr_uv * scr_tex - 0.5;
+  float2 p = scr_uv * tex_info.xy - 0.5;
   float2 i = floor(p);
   float2 f = p - i;
 
   /* Smooth horizontal beam, crisp vertical scanline edge */
-  float2 smooth_f = f * f * (3.0 - 2.0 * f);
-  float fx = lerp(f.x, smooth_f.x, BLURSCALEX);
+  float fx = lerp(f.x, f.x * f.x * (3.0 - 2.0 * f.x), BLURSCALEX);
   float fy = f.y * f.y * f.y * (f.y * (f.y * 6.0 - 15.0) + 10.0);
 
-  float2 sharp_uv = (i + float2(fx, fy) + 0.5) * inv_scr_tex;
-  float2 sample_uv = (is_vert > 0.5) ? sharp_uv.yx : sharp_uv.xy;
+  float2 sample_uv = (i + float2(fx, fy) + 0.5) * tex_info.zw;
+  if (output_size.z > 0.5)
+    sample_uv = sample_uv.yx;
 
-  float3 col = tex2D(texture, sample_uv).rgb;
+  half3 col = tex2D(texture, sample_uv).rgb;
 
-  /* Scanline profile: 0.0 at texel center, 1.0 at gap between scanlines */
-  float sy = abs(frac(scr_uv.y * scr_tex.y) - 0.5) * 2.0;
-  float lum = max(col.r, max(col.g, col.b));
-  float scan_depth = lerp(LOWLUMSCAN, HILUMSCAN, lum);
-  float scan = 1.0 - scan_depth * (sy * sy);
-  if (scr_tex.y >= SCAN_CUTOFF) scan = 1.0;
+  /* Scanline profile directly from f.y: 0.0 at texel center, 1.0 at gap */
+  half sy = 1.0h - abs((half)f.y * 2.0h - 1.0h);
+  half lum = max(col.r, max(col.g, col.b));
+  half scan_depth = lerp(LOWLUMSCAN, HILUMSCAN, lum);
+  half scan = (tex_info.y >= SCAN_CUTOFF) ? 1.0h : (1.0h - scan_depth * (sy * sy));
 
-  /* Physical-screen-aligned 2px Magenta/Green aperture grille (zero moire) */
-  float mx = floor(scr_uv.x * output_size.x);
-  float odd = step(0.5, frac(mx * 0.5));
-  float m_hi = 1.0 + MASK_DARK * 0.35;
-  float m_lo = 1.0 - MASK_DARK;
-  float3 mask = (odd < 0.5) ? float3(m_hi, m_lo, m_hi) : float3(m_lo, m_hi, m_lo);
+  /* Physical-screen-aligned 2px MG aperture grille with BRIGHTBOOST folded in */
+  half odd = (half)frac(floor(scr_uv.x * output_size.x) * 0.5);
+  half m_hi = (1.0h + MASK_DARK * 0.35h) * BRIGHTBOOST;
+  half m_lo = (1.0h - MASK_DARK) * BRIGHTBOOST;
+  half3 mask = (odd < 0.25h) ? half3(m_hi, m_lo, m_hi) : half3(m_lo, m_hi, m_lo);
 
-  col = saturate(col * scan * mask * BRIGHTBOOST);
-  oColor = float4(col, 1.0);
+  oColor = half4(saturate((col * scan) * mask), 1.0h);
 }
