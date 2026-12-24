@@ -171,7 +171,8 @@ typedef struct
    rsxProgramConst  *bgcolor[RSX_MAX_SHADERS];
    rsxProgramConst  *crt_texture_size[RSX_CRT_SHADER_COUNT];
    rsxProgramConst  *crt_output_size[RSX_CRT_SHADER_COUNT];
-   int crt_shader_id; /* -1 = off, 0..RSX_CRT_SHADER_COUNT-1 = built-in CRT */
+   int crt_shader_id; /* -1 = off, 0..RSX_CRT_SHADER_COUNT-1 = built-in CRT (.cgp) */
+   unsigned crt_filter_mode; /* video_rsx_crt: 0=off/.cgp, 1=zfast, 2=gdv, 3=lottes, 4=easymode */
    float crt_tex_w, crt_tex_h, crt_out_w, crt_out_h;
    rsxProgramAttrib *pos_index[RSX_MAX_SHADERS];
    rsxProgramAttrib *col_index[RSX_MAX_SHADERS];
@@ -1995,9 +1996,19 @@ static void rsx_blit_buffer(
 
 static inline unsigned rsx_active_game_shader(const rsx_t *rsx)
 {
-   if (rsx->crt_shader_id >= 0 && rsx->crt_shader_id < RSX_CRT_SHADER_COUNT
-         && rsx->fp_buffer[rsx->crt_shader_id])
-      return (unsigned)rsx->crt_shader_id;
+   int sid = rsx->crt_shader_id;
+   if (rsx->crt_filter_mode >= 1 && rsx->crt_filter_mode <= RSX_CRT_SHADER_COUNT)
+   {
+      static const int mode_to_sid[RSX_CRT_SHADER_COUNT] = {
+         RSX_SHADER_ZFAST_CRT,
+         RSX_SHADER_CRT_GDV_MINI,
+         RSX_SHADER_FAKELOTTES,
+         RSX_SHADER_CRT_EASYMODE
+      };
+      sid = mode_to_sid[rsx->crt_filter_mode - 1];
+   }
+   if (sid >= 0 && sid < RSX_CRT_SHADER_COUNT && rsx->fp_buffer[sid])
+      return (unsigned)sid;
    return RSX_SHADER_MENU;
 }
 
@@ -2529,6 +2540,10 @@ static bool rsx_frame(void* data, const void* frame,
       gcm->crt_tex_h = (float)height;
       gcm->crt_out_w = vp.w;
       gcm->crt_out_h = vp.h;
+      {
+         settings_t *settings = config_get_ptr();
+         gcm->crt_filter_mode = settings ? settings->uints.video_rsx_crt : 0;
+      }
       rsx_set_texture(gcm, &gcm->texture[gcm->tex_index]);
       rsx_draw_vertices(gcm);
       draw = true;
@@ -2731,6 +2746,50 @@ static void rsx_viewport_info(void* data, struct video_viewport* vp)
    rsx_t* gcm = (rsx_t*)data;
    if (gcm)
       *vp = gcm->vp;
+}
+
+/* Read the image last flipped to the screen back from RSX local memory as
+ * bottom-up BGR24 of the full screen (CRT filter, menu and overlays included). */
+static bool rsx_read_viewport(void *data, uint8_t *buffer, bool is_idle)
+{
+   rsx_t *gcm = (rsx_t*)data;
+   const rsx_buffer *shown;
+   unsigned x, y, vw, vh;
+
+   if (!gcm || !buffer)
+      return false;
+#if defined(HAVE_MENU_BUFFER)
+   if (gcm->menu_frame_enable)
+      shown = &gcm->menuBuffers[(gcm->menuBuffer + RSX_MAX_MENU_BUFFERS - 1)
+            % RSX_MAX_MENU_BUFFERS];
+   else
+#endif
+      shown = &gcm->buffers[(gcm->currentBuffer + RSX_MAX_BUFFERS - 1)
+            % RSX_MAX_BUFFERS];
+   if (!shown->ptr || shown->width <= 0 || shown->height <= 0)
+      return false;
+
+   vw = gcm->vp.full_width;
+   vh = gcm->vp.full_height;
+   if (!vw || !vh || vw > (unsigned)shown->width || vh > (unsigned)shown->height)
+      return false;
+
+   (void)is_idle;
+   rsx_wait_rsx_idle(gcm->context);
+
+   for (y = 0; y < vh; y++)
+   {
+      const uint32_t *src = shown->ptr
+            + (size_t)(shown->height - 1 - y) * shown->width;
+      for (x = 0; x < vw; x++)
+      {
+         uint32_t p = src[x];
+         *buffer++  = (uint8_t)(p);
+         *buffer++  = (uint8_t)(p >> 8);
+         *buffer++  = (uint8_t)(p >> 16);
+      }
+   }
+   return true;
 }
 
 #if 0
@@ -3014,7 +3073,7 @@ video_driver_t video_gcm =
    rsx_set_viewport,
    rsx_set_rotation,
    rsx_viewport_info,
-   NULL, /* read_viewport */
+   rsx_read_viewport,
    NULL, /* read_frame_raw */
 #ifdef HAVE_OVERLAY
    rsx_get_overlay_interface,

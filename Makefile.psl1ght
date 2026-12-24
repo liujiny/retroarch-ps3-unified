@@ -37,6 +37,13 @@ else
    LIBS := -lretro_psl1ght
 endif
 
+# NTFS and exFAT USB drives, read-only (libntfs_ext + FatFs R0.16)
+ifneq ($(PS3_USB_DRIVES),)
+   DEFINES += -DHAVE_PS3_USB_DRIVES
+   INCLUDE += -I$(PS3_USB_DRIVES)/include
+   LIBS += $(PS3_USB_DRIVES)/libps3usbdrives.a
+endif
+
 MACHDEP := -D__PSL1GHT__ -D__PS3__ -mcpu=cell -mno-sum-in-toc -fno-data-sections -fno-merge-constants
 DEFINES += -DRARCH_SINC_OBJECT
 CFLAGS += -Wall $(DEFINES) $(MACHDEP) $(INCLUDE)
@@ -119,7 +126,6 @@ SHARED_FLAGS += -DHAVE_MENU \
 		-DHAVE_REWIND \
 		-DHAVE_MULTIMAN \
 		-DHAVE_MEMINFO \
-		-DHAVE_RGUI \
 		-DHAVE_XMB \
 		-DHAVE_OZONE \
 		-DHAVE_GFX_WIDGETS \

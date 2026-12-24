@@ -3365,6 +3365,29 @@ static size_t setting_get_string_representation_video_hdr_subpixel_layout(
    return 0;
 }
 
+static size_t setting_get_string_representation_video_rsx_crt(
+      rarch_setting_t *setting, char *s, size_t len)
+{
+   if (setting)
+   {
+      switch (*setting->value.target.unsigned_integer)
+      {
+         case 0:
+            return strlcpy(s, msg_hash_to_str(
+                     MENU_ENUM_LABEL_VALUE_OFF), len);
+         case 1:
+            return strlcpy(s, "zfast-crt (Sharp)", len);
+         case 2:
+            return strlcpy(s, "crt-gdv-mini (Dynamic)", len);
+         case 3:
+            return strlcpy(s, "fakelottes (Shadow Mask)", len);
+         case 4:
+            return strlcpy(s, "crt-easymode", len);
+      }
+   }
+   return 0;
+}
+
 static size_t setting_get_string_representation_state_slot(
       rarch_setting_t *setting, char *s, size_t len)
 {
@@ -8993,6 +9016,43 @@ static void write_handler_logging_verbosity(rarch_setting_t *setting)
       command_event(rarch_cmd, NULL);
 }
 
+#ifdef __PSL1GHT__
+/* Keep settings changed in-game even while core/game overrides are active */
+static void setting_keep_past_overrides(rarch_setting_t *setting)
+{
+   char value[64];
+   const char *s = value;
+
+   if (!setting || !setting->name || !*setting->name || !setting->value.target.boolean)
+      return;
+   switch (setting->type)
+   {
+      case ST_BOOL:
+         s = *setting->value.target.boolean ? "true" : "false";
+         break;
+      case ST_INT:
+         snprintf(value, sizeof(value), "%d", *setting->value.target.integer);
+         break;
+      case ST_UINT:
+         snprintf(value, sizeof(value), "%u",
+               *setting->value.target.unsigned_integer);
+         break;
+      case ST_FLOAT:
+         snprintf(value, sizeof(value), "%f",
+               *setting->value.target.fraction);
+         break;
+      case ST_PATH:
+      case ST_STRING:
+      case ST_STRING_OPTIONS:
+         s = setting->value.target.string;
+         break;
+      default:
+         return;
+   }
+   config_keep_past_overrides(setting->name, s);
+}
+#endif
+
 static void general_write_handler(rarch_setting_t *setting)
 {
    enum event_command rarch_cmd = CMD_EVENT_NONE;
@@ -9002,6 +9062,10 @@ static void general_write_handler(rarch_setting_t *setting)
       return;
 
    rarch_cmd                    = write_handler_get_cmd(setting);
+
+#ifdef __PSL1GHT__
+   setting_keep_past_overrides(setting);
+#endif
 
    switch (setting->enum_idx)
    {
@@ -9988,6 +10052,9 @@ static void frontend_log_level_change_handler(rarch_setting_t *setting)
 {
    if (!setting)
       return;
+#ifdef __PSL1GHT__
+   setting_keep_past_overrides(setting);
+#endif
 
    verbosity_set_log_level(*setting->value.target.unsigned_integer);
 }
@@ -10008,6 +10075,9 @@ static void runahead_change_handler(rarch_setting_t *setting)
 
    if (!setting)
       return;
+#ifdef __PSL1GHT__
+   setting_keep_past_overrides(setting);
+#endif
 
    if (setting->enum_idx == MENU_ENUM_LABEL_RUNAHEAD_MODE)
    {
@@ -10074,6 +10144,9 @@ static void overlay_enable_toggle_change_handler(rarch_setting_t *setting)
    /* Force a re-init to apply updates */
    command_event(CMD_EVENT_OVERLAY_UNLOAD, NULL);
    command_event(CMD_EVENT_OVERLAY_INIT, NULL);
+#ifdef __PSL1GHT__
+   setting_keep_past_overrides(setting);
+#endif
 }
 
 static void overlay_show_mouse_cursor_change_handler(rarch_setting_t *setting)
@@ -10081,6 +10154,9 @@ static void overlay_show_mouse_cursor_change_handler(rarch_setting_t *setting)
    (void)setting;
 
    input_overlay_check_mouse_cursor();
+#ifdef __PSL1GHT__
+   setting_keep_past_overrides(setting);
+#endif
 }
 #endif
 
@@ -10200,6 +10276,17 @@ static void audio_driver_write_handler(rarch_setting_t *setting)
    menu_st->flags |= MENU_ST_FLAG_PREVENT_POPULATE
                     | MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
 }
+
+#ifdef __PSL1GHT__
+/* Hot-switch menu driver (XMB <-> Ozone) on the next frame without restarting */
+static void menu_driver_write_handler(rarch_setting_t *setting)
+{
+   general_write_handler(setting);
+   if (setting && setting->value.target.string
+         && !string_is_equal(setting->value.target.string, menu_driver_ident()))
+      video_driver_modify_disp_flags(VIDEO_FLAG_DRIVER_REINIT, 0);
+}
+#endif
 
 static int setting_record_driver_action_left(
       rarch_setting_t *setting, size_t idx, bool wraparound)
@@ -13325,6 +13412,12 @@ static void settings_build_drivers(
             if (string_options_entries[i].name_enum_idx
                   == MENU_ENUM_LABEL_AUDIO_DRIVER)
                SETTINGS_ACTION_SET(change, &(*list)[list_info->index - 1], audio_driver_write_handler)
+
+#ifdef __PSL1GHT__
+            if (string_options_entries[i].name_enum_idx
+                  == MENU_ENUM_LABEL_MENU_DRIVER)
+               SETTINGS_ACTION_SET(change, &(*list)[list_info->index - 1], menu_driver_write_handler)
+#endif
          }
 
          GROUP_END();

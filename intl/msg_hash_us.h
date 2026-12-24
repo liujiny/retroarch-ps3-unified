@@ -3183,10 +3183,17 @@ MSG_HASH(
    MENU_ENUM_LABEL_VALUE_MENU_DRIVER,
    "Menu"
    )
+#ifdef __PSL1GHT__
+MSG_HASH(
+   MENU_ENUM_SUBLABEL_MENU_DRIVER,
+   "The menu's look: XMB (the PS3's style, faster) or Ozone. Changes at once."
+   )
+#else
 MSG_HASH(
    MENU_ENUM_SUBLABEL_MENU_DRIVER,
    "Menu driver to use. (Restart required)"
    )
+#endif
 MSG_HASH(
    MENU_ENUM_LABEL_HELP_MENU_DRIVER_XMB,
    "XMB is a RetroArch GUI that looks like a 7th generation console menu. It can support the same features as Ozone."

@@ -53,6 +53,9 @@
 #ifndef IS_SALAMANDER
 #include "../../core_info.h"
 #endif
+#if defined(HAVE_PS3_USB_DRIVES) && !defined(IS_SALAMANDER)
+#include <ps3_usb_drives.h>
+#endif
 
 #if !defined(IS_SALAMANDER) && defined(HAVE_NETWORKING)
 #include "../../network/netplay/netplay.h"
@@ -75,16 +78,66 @@ SYS_PROCESS_PARAM(1001, 0x100000)
 SYS_PROCESS_PARAM(1001, 0x200000)
 #endif
 
-#ifndef __PSL1GHT__
 #ifdef HAVE_MULTIMAN
 #define MULTIMAN_SELF_FILE "/dev_hdd0/game/BLES80608/USRDIR/RELOAD.SELF"
+#ifndef __PSL1GHT__
 static bool multiman_detected  = false;
+#elif !defined(IS_SALAMANDER)
+static bool multiman_detected  = false;
+/* Put after the content when this frontend restarts into another core on
+ * its own (a playlist, history), so that core can tell the restart from
+ * a launcher's start. When multiMAN started the session, the restart
+ * passes MULTIMAN_SELF_FILE there instead, and the return carries over. */
+#define PS3_RELAUNCH_ARG "--ps3-relaunch"
+
+static bool ps3_started_by_multiman(int argc, char *argv[])
+{
+   int i;
+   int args            = 0;
+   const char *content = NULL;
+
+   if (!path_is_valid(MULTIMAN_SELF_FILE))
+      return false;
+
+   for (i = 1; i < argc; i++)
+   {
+      if (!argv[i] || !*argv[i])
+         continue;
+      if (string_is_equal(argv[i], MULTIMAN_SELF_FILE))
+         return true;
+      if (string_is_equal(argv[i], PS3_RELAUNCH_ARG))
+         return false;
+      if (!content)
+         content = argv[i];
+      args++;
+   }
+
+   return args == 1 && path_is_valid(content);
+}
 #endif
 #endif
 
 #ifndef IS_SALAMANDER
 static enum frontend_fork ps3_fork_mode = FRONTEND_FORK_NONE;
 static char ps3_boot_self_path[PATH_MAX_LENGTH];
+static volatile bool ps3_sysutil_exit_requested = false;
+
+#ifdef HAVE_PS3_USB_DRIVES
+static void ps3_usb_drives_say(const char *msg)
+{
+   RARCH_LOG("[USB] %s.\n", msg);
+}
+
+static void ps3_usb_drives_log_list(void)
+{
+   struct ps3_usb_drive drives[PS3_USB_DRIVES_MAX];
+   size_t n = ps3_usb_drives_list(drives, PS3_USB_DRIVES_MAX);
+   size_t i;
+   for (i = 0; i < n; i++)
+      RARCH_LOG("[USB] %s: %s \"%s\" on USB %d, read-only.\n",
+            drives[i].root, drives[i].kind, drives[i].label, drives[i].port);
+}
+#endif
 
 const char *frontend_ps3_get_self_path(void)
 {
@@ -113,6 +166,7 @@ static void callback_sysutil_exit(uint64_t status,
          {
             frontend_ctx_driver_t *frontend = frontend_get_ptr();
 
+            ps3_sysutil_exit_requested = true;
             if (frontend)
                frontend->shutdown = frontend_ps3_shutdown;
 
@@ -244,6 +298,20 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
       strlcpy(ps3_boot_self_path, argv[0], sizeof(ps3_boot_self_path));
       path_set(RARCH_PATH_CORE, ps3_boot_self_path);
    }
+#ifdef HAVE_MULTIMAN
+   multiman_detected = (argc && argv) && ps3_started_by_multiman(*argc, argv);
+#endif
+#ifdef HAVE_PS3_USB_DRIVES
+   /* Mount NTFS and exFAT USB drives read-only before content loads */
+   ps3_usb_drives_scan();
+   ps3_usb_drives_log_list();
+   ps3_usb_drives_log = ps3_usb_drives_say;
+#endif
+#ifdef HAVE_MULTIMAN
+   if (multiman_detected)
+      RARCH_LOG("[PS3] Started by multiMAN: quitting returns to %s.\n",
+            MULTIMAN_SELF_FILE);
+#endif
    if (params && *argc > 1 && (argv[1] && *argv[1]))
 #ifdef HAVE_NETWORKING
    if (!string_is_equal(argv[1], "-H") && !string_is_equal(argv[1], "-C"))
@@ -379,6 +447,9 @@ static void frontend_ps3_deinit(void *data)
 {
    (void)data;
 #ifndef IS_SALAMANDER
+#ifdef HAVE_PS3_USB_DRIVES
+   ps3_usb_drives_unmount();
+#endif
 
 #if defined(HAVE_SYSMODULES)
 #ifdef HAVE_FREETYPE
@@ -445,6 +516,11 @@ static int frontend_ps3_exec_exitspawn(const char *path,
    for (i = 0; i < sizeof(spawn_data); ++i)
       spawn_data[i] = i & 0xff;
 
+#if defined(HAVE_PS3_USB_DRIVES) && !defined(IS_SALAMANDER)
+   /* The next process mounts the drives again */
+   ps3_usb_drives_unmount();
+#endif
+
 #ifndef __PSL1GHT__
    ret = sceNpDrmProcessExitSpawn(license_data, path,
          (const char** const)argv, envp, (sys_addr_t)spawn_data,
@@ -458,6 +534,10 @@ static int frontend_ps3_exec_exitspawn(const char *path,
             envp, NULL, 0, 1000, SYS_PROCESS_SPAWN_STACK_SIZE_1M);
    }
 
+#if defined(HAVE_PS3_USB_DRIVES) && !defined(IS_SALAMANDER)
+   /* Back only if the spawn failed */
+   ps3_usb_drives_scan();
+#endif
    return ret;
 }
 
@@ -467,7 +547,7 @@ static void frontend_ps3_exec(const char *path, bool should_load_game)
 #ifdef HAVE_NETWORKING
    const char *arg_data[NETPLAY_FORK_MAX_ARGS];
 #else
-   const char *arg_data[2];
+   const char *arg_data[3];
 #endif
    char game_path[PATH_MAX_LENGTH];
    bool verbosity = verbosity_is_enabled();
@@ -492,7 +572,14 @@ static void frontend_ps3_exec(const char *path, bool should_load_game)
       {
          strlcpy(game_path, content, sizeof(game_path));
          arg_data[0] = game_path;
+#if defined(__PSL1GHT__) && defined(HAVE_MULTIMAN)
+         /* Tell the next core whether multiMAN started the session */
+         arg_data[1] = multiman_detected
+               ? MULTIMAN_SELF_FILE : PS3_RELAUNCH_ARG;
+         arg_data[2] = NULL;
+#else
          arg_data[1] = NULL;
+#endif
       }
    }
 #endif
@@ -527,6 +614,17 @@ static void frontend_ps3_exitspawn(char *s, size_t len, char *args)
    if (ps3_fork_mode == FRONTEND_FORK_NONE)
    {
       frontend_ctx_driver_t *frontend = frontend_get_ptr();
+
+#if defined(__PSL1GHT__) && defined(HAVE_MULTIMAN)
+      /* Quit back to multiMAN when it started us, unless the PS button asked for XMB */
+      if (     multiman_detected
+            && !ps3_sysutil_exit_requested
+            && path_is_valid(MULTIMAN_SELF_FILE))
+      {
+         RARCH_LOG("[PS3] Returning to multiMAN.\n");
+         frontend_ps3_exec(MULTIMAN_SELF_FILE, false);
+      }
+#endif
 
       if (frontend)
          frontend->shutdown = frontend_ps3_shutdown;
@@ -636,6 +734,21 @@ static int frontend_ps3_parse_drive_list(void *data, bool load_content)
          msg_hash_to_str(MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR),
          enum_idx,
          FILE_TYPE_DIRECTORY, 0, 0, NULL);
+#ifdef HAVE_PS3_USB_DRIVES
+   {
+      /* NTFS and exFAT USB drives, rescanning for drives plugged in later */
+      struct ps3_usb_drive drives[PS3_USB_DRIVES_MAX];
+      size_t i, n;
+      ps3_usb_drives_scan();
+      n = ps3_usb_drives_list(drives, PS3_USB_DRIVES_MAX);
+      for (i = 0; i < n; i++)
+         menu_entries_append(list,
+               drives[i].root,
+               msg_hash_to_str(MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR),
+               enum_idx,
+               FILE_TYPE_DIRECTORY, 0, 0, NULL);
+   }
+#endif
 #endif
 
    return 0;

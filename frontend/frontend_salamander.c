@@ -154,8 +154,17 @@ static void salamander_init(char *s, size_t len)
           && (libretro_path && *libretro_path)
           && !string_is_equal(libretro_path, "builtin"))
       {
-         strlcpy(s, libretro_path, len);
-         config_valid = true;
+         /* Gone since it was saved (removed, or an update shipped
+          * other cores): launching it would fail before any core
+          * could correct the config. */
+         if (!path_is_valid(libretro_path))
+            RARCH_WARN("\"%s\" is missing; looking for another core.\n",
+                  libretro_path);
+         else
+         {
+            strlcpy(s, libretro_path, len);
+            config_valid = true;
+         }
       }
 
       config_file_free(config);

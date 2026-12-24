@@ -3749,6 +3749,25 @@ static int menu_displaylist_parse_load_content_settings(
          }
       }
 
+#ifdef HAVE_GCM
+      if (menu_displaylist_parse_settings_enum(list,
+               PARSE_ONLY_UINT, false,
+               menu_setting_find_enum(MENU_ENUM_LABEL_VIDEO_RSX_CRT),
+               MENU_ENUM_LABEL_VIDEO_RSX_CRT, true,
+               settings->bools.menu_show_advanced_settings) == 0)
+         count++;
+#endif
+
+#ifdef __PSL1GHT__
+      if (     !settings->bools.kiosk_mode_enable
+            && menu_displaylist_parse_settings_enum(list,
+                  PARSE_ONLY_STRING_OPTIONS, false,
+                  menu_setting_find_enum(MENU_ENUM_LABEL_MENU_DRIVER),
+                  MENU_ENUM_LABEL_MENU_DRIVER, true,
+                  settings->bools.menu_show_advanced_settings) == 0)
+         count++;
+#endif
+
       if (!settings->bools.kiosk_mode_enable)
       {
          if (settings->bools.quick_menu_show_options)
@@ -11013,6 +11032,9 @@ unsigned menu_displaylist_build_list(
                   { MENU_ENUM_LABEL_VIDEO_VI_WIDTH, PARSE_ONLY_UINT, false },
                   { MENU_ENUM_LABEL_VIDEO_VFILTER, PARSE_ONLY_BOOL, false },
                   { MENU_ENUM_LABEL_VIDEO_SMOOTH, PARSE_ONLY_BOOL, false },
+#ifdef HAVE_GCM
+                  { MENU_ENUM_LABEL_VIDEO_RSX_CRT, PARSE_ONLY_UINT, false },
+#endif
                   { MENU_ENUM_LABEL_VIDEO_CROP_OVERSCAN, PARSE_ONLY_BOOL, false },
                   { MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_TOP, PARSE_ONLY_UINT, false },
                   { MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_BOTTOM, PARSE_ONLY_UINT, false },

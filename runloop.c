@@ -7952,6 +7952,33 @@ int runloop_iterate(void)
 #endif
    bool audio_sync                        = settings->bools.audio_sync;
    bool savestate_automatic_enable        = settings->uints.savestate_automatic_interval > 0;
+#if defined(__PSL1GHT__) && defined(HAVE_MENU)
+   if (video_driver_get_disp_flags() & VIDEO_FLAG_DRIVER_REINIT)
+   {
+      int reinit_flags = DRIVER_VIDEO_MASK | DRIVER_INPUT_MASK
+         | DRIVER_MENU_MASK;
+      struct menu_state *menu_st = menu_state_get_ptr();
+      bool other_menu = menu_st->driver_data && !string_is_equal(
+            settings->arrays.menu_driver, menu_driver_ident());
+      if (other_menu)
+         menu_st->flags &= ~MENU_ST_FLAG_DATA_OWN;
+      video_driver_modify_disp_flags(0, VIDEO_FLAG_DRIVER_REINIT);
+      RARCH_LOG("[Video] Reinitialising video/menu driver for hot menu switch.\n");
+      command_event(CMD_EVENT_REINIT, &reinit_flags);
+      video_driver_set_aspect_ratio();
+      if (other_menu && (menu_st->flags & MENU_ST_FLAG_ALIVE))
+      {
+         if (menu_st->driver_data && menu_st->driver_ctx->toggle)
+            menu_st->driver_ctx->toggle(menu_st->userdata, true);
+         menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
+         if (!retroarch_ctl(RARCH_CTL_IS_DUMMY_CORE, NULL))
+         {
+            bool flush = false;
+            menu_driver_ctl(RARCH_MENU_CTL_SET_PENDING_QUICK_MENU, &flush);
+         }
+      }
+   }
+#endif
 #ifdef HAVE_DISCORD
    discord_state_t *discord_st            = discord_state_get_ptr();
 

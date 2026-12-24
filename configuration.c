@@ -7490,6 +7490,97 @@ static void input_autoconf_state_restore(input_autoconf_backup_t *bkp)
    bkp->autoconf_labels = NULL;
 }
 
+#ifdef __PSL1GHT__
+/* What the user changed while overrides are active; NULL for nothing */
+static config_file_t *config_kept = NULL;
+
+static const char *const config_kept_sensitive_keys[] = {
+   "cheevos_password",
+   "cheevos_token",
+   "webdav_password",
+   "google_drive_refresh_token",
+   "smb_client_password",
+   "content_show_settings_password",
+   "kiosk_mode_password",
+   "netplay_password",
+   "netplay_spectate_password"
+};
+
+void config_keep_past_overrides(const char *key, const char *value)
+{
+   size_t i;
+
+   if (     !key || !*key || !value
+         || !(runloop_state_get_ptr()->flags & RUNLOOP_FLAG_OVERRIDES_ACTIVE)
+         || !config_st || !config_st->bools.config_save_on_exit)
+      return;
+   for (i = 0; i < ARRAY_SIZE(config_kept_sensitive_keys); i++)
+      if (string_is_equal(key, config_kept_sensitive_keys[i]))
+         return;
+   if (config_kept || (config_kept = config_file_new_alloc()))
+      config_set_string(config_kept, key, value);
+}
+
+/* Writes the kept settings to the main config, except for keys that an
+ * active override explicitly owns. */
+static void config_write_kept(void)
+{
+   struct config_file_entry entry;
+   char *file, *next;
+   char list[PATH_MAX_LENGTH];
+   config_file_t *conf    = NULL;
+   config_file_t *kept    = config_kept;
+   const char *path       = path_get(RARCH_PATH_CONFIG);
+   const char *overrides  = path_get(RARCH_PATH_CONFIG_OVERRIDE);
+   unsigned written       = 0;
+
+   if (!kept)
+      return;
+   config_kept            = NULL;
+
+   /* Active override files are joined with '|' */
+   strlcpy(list, overrides ? overrides : "", sizeof(list));
+   for (file = list; file && *file; file = next)
+   {
+      if ((next = strchr(file, '|')))
+         *next++ = '\0';
+      if ((conf = config_file_new_from_path_to_string(file)))
+      {
+         if (config_get_entry_list_head(conf, &entry))
+            do
+            {
+               if (entry.key && config_get_entry(kept, entry.key))
+                  config_unset(kept, entry.key);
+            } while (config_get_entry_list_next(&entry));
+         config_file_free(conf);
+      }
+   }
+
+   if (path && *path && (conf = config_file_new_from_path_to_string(path)))
+   {
+      if (config_get_entry_list_head(kept, &entry))
+         do
+         {
+            if (entry.key && entry.value && config_get_entry(conf, entry.key))
+            {
+               config_set_string(conf, entry.key, entry.value);
+               written++;
+            }
+         } while (config_get_entry_list_next(&entry));
+      if (written)
+      {
+         if (config_file_write(conf, path, true))
+            RARCH_LOG("[Config] Kept %u setting(s) changed in the game.\n",
+                  written);
+         else
+            RARCH_ERR("[Config] Failed to write \"%s\".\n", path);
+      }
+      config_file_free(conf);
+   }
+   config_file_free(kept);
+}
+#endif
+
 /**
  * config_unload_override:
  *
@@ -7504,6 +7595,9 @@ bool config_unload_override(void)
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    bool fullscreen_prev        = settings->bools.video_fullscreen;
 
+#ifdef __PSL1GHT__
+   config_write_kept();
+#endif
    runloop_st->flags &= ~RUNLOOP_FLAG_OVERRIDES_ACTIVE;
    path_clear(RARCH_PATH_CONFIG_OVERRIDE);
 

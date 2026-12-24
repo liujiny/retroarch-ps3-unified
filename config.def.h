@@ -543,6 +543,10 @@
 #define DEFAULT_VIDEO_SMOOTH false
 #endif
 
+/* RSX (PS3) built-in modern CRT shader selector:
+ * 0 off (or .cgp preset), 1 zfast-crt, 2 crt-gdv-mini, 3 fakelottes, 4 crt-easymode */
+#define DEFAULT_VIDEO_RSX_CRT 0
+
 /* Graphics context specific scaling */
 #define DEFAULT_VIDEO_CTX_SCALING false
 
@@ -1066,7 +1070,12 @@
 #define DEFAULT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY 80
 #define DEFAULT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY 50
 
+/* The PS3 pad driver already puts the console's enter button on OK */
+#if defined(__PS3__)
+#define DEFAULT_MENU_SWAP_OK_CANCEL_BUTTONS false
+#else
 #define DEFAULT_MENU_SWAP_OK_CANCEL_BUTTONS true
+#endif
 #define DEFAULT_MENU_SWAP_SCROLL_BUTTONS false
 #define DEFAULT_MENU_SINGLECLICK_PLAYLISTS false
 #define DEFAULT_MENU_ALLOW_TABS_BACK true

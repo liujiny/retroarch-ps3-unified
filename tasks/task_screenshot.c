@@ -745,6 +745,15 @@ static bool take_screenshot_viewport(
    if (!vp.width || !vp.height)
       return false;
 
+#if defined(__PS3__)
+   /* The RSX driver reads the whole screen, the menu and CRT filter included,
+    * not only the game's viewport. */
+   vp.width  = vp.full_width;
+   vp.height = vp.full_height;
+   if (!vp.width || !vp.height)
+      return false;
+#endif
+
    /* Prefer a native HDR read-back when the driver offers one. This path is
     * entirely additive: if read_viewport_hdr is absent or returns false
     * (e.g. not in HDR mode, or the driver has no HDR read-back), we fall
@@ -788,11 +797,13 @@ static bool take_screenshot_viewport(
          && video_st->current_video->read_viewport(
             video_st->data, buffer, runloop_flags & RUNLOOP_FLAG_IDLE)))
    {
-      /* Limit image to screen size */
+#if !defined(__PS3__)
+      /* Limit image to screen size (RSX reads the full screen, larger than game viewport) */
       if (vp.width > video_st->width)
          vp.width = video_st->width;
       if (vp.height > video_st->height)
          vp.height = video_st->height;
+#endif
 
       /* Data read from viewport is in bottom-up order, suitable for BMP. */
       if (screenshot_dump(screenshot_dir,

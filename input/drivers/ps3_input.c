@@ -527,7 +527,7 @@ static void ps3_input_poll(void *data)
          int code            = last_kbdata[i].keycode[j];
          int newly_depressed = 1;
 
-         for (k = 0; k < PS3_MAX_KB_PORT_NUM; i++)
+         for (k = 0; k < ps3->kbdata[i].nb_keycode; k++)
          {
             if (ps3->kbdata[i].keycode[k] == code)
             {
@@ -549,7 +549,7 @@ static void ps3_input_poll(void *data)
          int code          = ps3->kbdata[i].keycode[j];
          int newly_pressed = 1;
 
-         for (k = 0; k < PS3_MAX_KB_PORT_NUM; i++)
+         for (k = 0; k < last_kbdata[i].nb_keycode; k++)
          {
             if (last_kbdata[i].keycode[k] == code)
             {
