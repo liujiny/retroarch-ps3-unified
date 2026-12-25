@@ -44,6 +44,7 @@
 #include <rsx/rsx.h>
 #include <rsx/nv40.h>
 #include <ppu-types.h>
+#include <sys/mutex.h>
 #endif
 
 #include "../../driver.h"
@@ -212,6 +213,9 @@ typedef struct
    u32 depth_offset;
 
    bool menu_frame_enable;
+#if defined(HAVE_MENU_BUFFER)
+   bool has_menu_buffers;
+#endif
    /* The menu's scissor rectangle (top-down), kept so that text, which
     * moves the viewport, can put it back */
    bool menu_scissor_on;
@@ -689,16 +693,17 @@ static void *rsx_font_init(void *data,
 
    font->vertices           = (rsx_vertex_t *)rsxMemalign(128,
          sizeof(rsx_vertex_t) * RSX_MAX_FONT_VERTICES);
+   if (!font->vertices)
+      goto error;
    font->vert_idx           = 0;
    font->rsx->font_vert_idx = 0;
 
    font->tex_width          = font->atlas->width;
    font->tex_height         = font->atlas->height;
    font->texture.data       = (u32*)rsxMemalign(128, (font->tex_height * font->tex_width));
-   rsxAddressToOffset(font->texture.data, &font->texture.offset);
-
    if (!font->texture.data)
       goto error;
+   rsxAddressToOffset(font->texture.data, &font->texture.offset);
 
    if (!rsx_font_upload_atlas(font->rsx, font))
       goto error;
@@ -1162,7 +1167,7 @@ static bool rsx_font_get_line_metrics(void* data, struct font_line_metrics **met
  * VIDEO DRIVER
  */
 
-static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
+static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
       const void *frame, unsigned width, unsigned height, unsigned pitch,
       bool rgb32, bool menu, enum texture_filter_type filter_type)
 {
@@ -1173,7 +1178,10 @@ static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
 
    if (!texture->data || needed > texture->alloc_size)
    {
-      u32 alloc_bytes     = MAX(needed, (u32)(texture->height * pitch));
+      /* Allocate only the actual frame footprint instead of scaling by the
+       * display height (1080p), saving several MiB of RSX local VRAM when a
+       * core (e.g. PGM2 KOV3) holds large ROM tables in VRAM. */
+      u32 alloc_bytes     = needed;
       if (texture->data)
       {
          if (rsx && rsx->context)
@@ -1186,7 +1194,7 @@ static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
       if (!texture->data)
       {
          RARCH_ERR("[RSX] rsx_load_texture_data: rsxMemalign(%u) failed.\n", alloc_bytes);
-         return;
+         return false;
       }
       texture->alloc_size = alloc_bytes;
       rsxAddressToOffset(texture->data, &texture->offset);
@@ -1237,6 +1245,7 @@ static void rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    texture->mag_filter    = mag_filter;
    texture->wrap_s        = GCM_TEXTURE_CLAMP_TO_EDGE;
    texture->wrap_t        = GCM_TEXTURE_CLAMP_TO_EDGE;
+   return true;
 }
 
 static void rsx_set_projection(rsx_t *rsx,
@@ -1297,10 +1306,18 @@ static void rsx_set_viewport(void *data, unsigned vp_width, unsigned vp_height,
    vp.offset[2]               = (vp.max + vp.min) * 0.5f;
    vp.offset[3]               = 0.0f;
 
+#ifdef __PSL1GHT__
+   extern void ps3_rsx_ctx_lock(void);
+   extern void ps3_rsx_ctx_unlock(void);
+   ps3_rsx_ctx_lock();
+#endif
    rsxSetViewport(rsx->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
    for (i = 0; i < 8; i++)
       rsxSetViewportClip(rsx->context, i, rsx->width, rsx->height);
    rsxSetScissor(rsx->context, vp.x, vp.y, vp.w, vp.h);
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_unlock();
+#endif
 
    rsx_set_projection(rsx, &ortho, allow_rotate);
 }
@@ -1366,9 +1383,11 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
 {
    if (gcmSetFlip(context, buffer) == 0)
    {
-      rsxFlushBuffer (context);
-      /* Prevent the RSX from continuing until the flip has finished. */
-      gcmSetWaitFlip (context);
+      rsxFlushBuffer(context);
+      /* Do NOT queue gcmSetWaitFlip(context) here: stalling the RSX FIFO until
+       * VBLANK blocks async core M2MF VRAM DMA transfers for up to 16 ms.
+       * Backbuffer reuse is synchronized on CPU via rsx_wait_flip() at the
+       * start of the next rsx_frame() before binding and clearing the surface. */
       return 1;
    }
    return 0;
@@ -1378,6 +1397,35 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
 
 static u32 rsx_idle_serial;
 static gcmContextData *ps3_rsx_saved_context = NULL;
+#ifdef __PSL1GHT__
+static sys_mutex_t ps3_rsx_ctx_mutex;
+static int ps3_rsx_ctx_mutex_ready = 0;
+
+static void ps3_rsx_ctx_mutex_init(void)
+{
+   if (!ps3_rsx_ctx_mutex_ready)
+   {
+      sys_mutex_attr_t attr;
+      sysMutexAttrInitialize(attr);
+      attr.attr_protocol  = SYS_MUTEX_PROTOCOL_PRIO_INHERIT;
+      attr.attr_recursive = SYS_MUTEX_ATTR_RECURSIVE;
+      if (sysMutexCreate(&ps3_rsx_ctx_mutex, &attr) == 0)
+         ps3_rsx_ctx_mutex_ready = 1;
+   }
+}
+
+void ps3_rsx_ctx_lock(void)
+{
+   if (ps3_rsx_ctx_mutex_ready)
+      sysMutexLock(ps3_rsx_ctx_mutex, 0);
+}
+
+void ps3_rsx_ctx_unlock(void)
+{
+   if (ps3_rsx_ctx_mutex_ready)
+      sysMutexUnlock(ps3_rsx_ctx_mutex);
+}
+#endif
 
 /* Wait until the RSX is past everything issued. Each wait uses a unique
  * serial: with a constant value, the label left by the previous wait would
@@ -1385,14 +1433,23 @@ static gcmContextData *ps3_rsx_saved_context = NULL;
 static void rsx_wait_rsx_idle(gcmContextData *context)
 {
    volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
+   int tries = 16667; /* <= 500 ms bounded GPU idle wait */
+   if (!context || !label)
+      return;
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_lock();
+#endif
    if (!rsx_idle_serial)
       *label = 0;
    if (!++rsx_idle_serial)
       rsx_idle_serial = 1;
    rsxSetWriteBackendLabel(context, GCM_LABEL_INDEX, rsx_idle_serial);
    rsxFlushBuffer(context);
-   while (*label != rsx_idle_serial)
+   while (*label != rsx_idle_serial && --tries > 0)
       usleep(30);
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_unlock();
+#endif
 }
 
 void ps3_rsx_drain_before_exitspawn(void)
@@ -1410,6 +1467,9 @@ void ps3_rsx_drain_before_exitspawn(void)
       if (label)
       {
          int tries = 16667; /* <= 500 ms bounded GPU idle drain */
+#ifdef __PSL1GHT__
+         ps3_rsx_ctx_lock();
+#endif
          if (!rsx_idle_serial)
             *label = 0;
          if (!++rsx_idle_serial)
@@ -1418,6 +1478,9 @@ void ps3_rsx_drain_before_exitspawn(void)
          rsxFlushBuffer(ps3_rsx_saved_context);
          while (*label != rsx_idle_serial && --tries > 0)
             usleep(30);
+#ifdef __PSL1GHT__
+         ps3_rsx_ctx_unlock();
+#endif
       }
    }
 }
@@ -1431,6 +1494,9 @@ static void rsx_wait_flip(void)
 
 gcmContextData *ps3_rsx_ensure_context(void)
 {
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_mutex_init();
+#endif
    if (!ps3_rsx_saved_context)
    {
       /* Allocate a 1MB-aligned buffer to be our shared I/O memory with the RSX. */
@@ -1464,13 +1530,25 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
    if (!context)
       goto error;
 
-   /* Get the state of the display */
-   if (videoGetState(0, 0, &state) != 0)
-      goto error;
-
-   /* Make sure display is enabled */
-   if (state.state != 0)
-      goto error;
+   /* Get the state of the display (retry briefly if transient VIDEO_STATE_BUSY
+    * immediately after Salamander/core exitspawn). */
+   {
+      int tries;
+      int rc = -1;
+      for (tries = 0; tries < 200; tries++)
+      {
+         rc = videoGetState(0, 0, &state);
+         if (rc == 0 && state.state == 0)
+            break;
+         usleep(1000);
+      }
+      if (rc != 0 || state.state != 0)
+      {
+         RARCH_ERR("[RSX] videoGetState failed or busy (rc=%d state=%u).\n",
+               rc, (unsigned)state.state);
+         goto error;
+      }
+   }
 
    /* Get the current resolution */
    if (videoGetResolution(state.displayMode.resolution, &res) != 0)
@@ -1498,6 +1576,12 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
 
    gcm->depth_pitch  = res.width * sizeof(u32);
    gcm->depth_buffer = (u32 *)rsxMemalign(64, (res.height * gcm->depth_pitch));  /* Beware, if was (res.height * gcm->depth_pitch) * 2 */
+   if (!gcm->depth_buffer)
+   {
+      RARCH_ERR("[RSX] Failed to allocate depth buffer (%ux%u).\n",
+            (unsigned)res.width, (unsigned)res.height);
+      goto error;
+   }
 
    rsxAddressToOffset(gcm->depth_buffer, &gcm->depth_offset);
 
@@ -1684,6 +1768,12 @@ static void* rsx_init(const video_info_t* video,
    memset(rsx, 0, sizeof(rsx_t));
 
    rsx->context = rsx_init_screen(rsx);
+   if (!rsx->context)
+   {
+      RARCH_ERR("[RSX] rsx_init_screen failed.\n");
+      free(rsx);
+      return NULL;
+   }
 
    if (!(ctx_driver = rsx_get_context(rsx)))
    {
@@ -1703,10 +1793,26 @@ static void* rsx_init(const video_info_t* video,
    }
 
 #if defined(HAVE_MENU_BUFFER)
+   rsx->has_menu_buffers = true;
    for (i = 0; i < RSX_MAX_MENU_BUFFERS; i++)
    {
       if (!rsx_make_buffer(&rsx->menuBuffers[i], rsx->width, rsx->height, i+RSX_MAX_BUFFERS))
-         RARCH_ERR("[RSX] Failed to allocate menu buffer %d (%ux%u).\n", i, rsx->width, rsx->height);
+      {
+         int j;
+         RARCH_WARN("[RSX] Menu buffer %d (%ux%u) unavailable; sharing primary buffers.\n",
+               i, rsx->width, rsx->height);
+         for (j = 0; j < i; j++)
+         {
+            if (rsx->menuBuffers[j].ptr)
+            {
+               rsxFree(rsx->menuBuffers[j].ptr);
+               rsx->menuBuffers[j].ptr    = NULL;
+               rsx->menuBuffers[j].offset = 0;
+            }
+         }
+         rsx->has_menu_buffers = false;
+         break;
+      }
       rsx_init_render_target(rsx, &rsx->menuBuffers[i], i+RSX_MAX_BUFFERS);
    }
 #endif
@@ -2475,7 +2581,7 @@ static void rsx_update_screen(rsx_t* gcm)
 {
    rsx_buffer *buffer    = NULL;
 #if defined(HAVE_MENU_BUFFER)
-   if (gcm->menu_frame_enable)
+   if (gcm->menu_frame_enable && gcm->has_menu_buffers)
    {
       buffer             = &gcm->menuBuffers[gcm->menuBuffer];
       gcm->menuBuffer    = (gcm->menuBuffer + 1) % RSX_MAX_MENU_BUFFERS;
@@ -2500,7 +2606,15 @@ static void rsx_update_screen(rsx_t* gcm)
     * with busy status, drops frames, and lets PPU overwrite in-flight buffers. */
    if (gcm->flip_pending)
    {
+#ifdef __PSL1GHT__
+      /* Release RSX context mutex during VSYNC wait so core worker DMA threads
+       * can issue short (~10 us) M2MF transfers without stalling on display flip. */
+      ps3_rsx_ctx_unlock();
+#endif
       rsx_wait_flip();
+#ifdef __PSL1GHT__
+      ps3_rsx_ctx_lock();
+#endif
       gcm->flip_pending = false;
    }
 
@@ -2508,7 +2622,6 @@ static void rsx_update_screen(rsx_t* gcm)
       gcm->flip_pending = true;
    else
       rsxFlushBuffer(gcm->context);
-   rsxSetSurface(gcm->context, &gcm->surface[gcm->nextBuffer]);
 #ifdef HAVE_SYSUTILS
    cellSysutilCheckCallback();
 #endif
@@ -2537,6 +2650,14 @@ static bool rsx_frame(void* data, const void* frame,
    if (did_resize)
       rsx_update_viewport(gcm);
 
+   /* Complete prior flip on CPU BEFORE locking the RSX context and touching
+    * the next backbuffer, keeping the RSX FIFO free for core DMA during VSYNC. */
+   if (gcm->flip_pending)
+   {
+      rsx_wait_flip();
+      gcm->flip_pending = false;
+   }
+
    vp.min                           = 0.0f;
    vp.max                           = 1.0f;
    vp.x                             = gcm->vp.x;
@@ -2551,6 +2672,21 @@ static bool rsx_frame(void* data, const void* frame,
    vp.offset[1]                     = vp.y + vp.h * 0.5f;
    vp.offset[2]                     = (vp.max + vp.min) * 0.5f;
    vp.offset[3]                     = 0.0f;
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_lock();
+#endif
+   {
+#if defined(HAVE_MENU_BUFFER)
+      int target_idx = (gcm->menu_frame_enable && gcm->has_menu_buffers)
+         ? (RSX_MAX_BUFFERS + gcm->menuBuffer)
+         : gcm->currentBuffer;
+#else
+      int target_idx = gcm->currentBuffer;
+#endif
+      rsxSetSurface(gcm->context, &gcm->surface[target_idx]);
+      rsxSetScissor(gcm->context, 0, 0, gcm->width, gcm->height);
+      rsx_clear_surface(gcm);
+   }
    rsxSetViewport(gcm->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
    if (did_resize)
    {
@@ -2569,26 +2705,46 @@ static bool rsx_frame(void* data, const void* frame,
 
    if (frame && width && height)
    {
+      rsx_texture_t *active_tex;
+      bool tex_ok;
       gcm->tex_index  = ((gcm->tex_index + 1) % RSX_MAX_TEXTURES);
-      rsx_load_texture_data(gcm,
-            &gcm->texture[gcm->tex_index],
+      active_tex      = &gcm->texture[gcm->tex_index];
+      tex_ok          = rsx_load_texture_data(gcm,
+            active_tex,
             frame, width, height, pitch, gcm->rgb32, false,
             gcm->smooth
             ? TEXTURE_FILTER_LINEAR
             : TEXTURE_FILTER_NEAREST);
-      /* TODO/FIXME - pipeline ID being used here is RSX_SHADER_MENU,
-       * shouldn't this be RSX_SHADER_STOCK_BLEND instead? */
-      gcm->crt_tex_w = (float)width;
-      gcm->crt_tex_h = (float)height;
-      gcm->crt_out_w = vp.w;
-      gcm->crt_out_h = vp.h;
+      if (!tex_ok && gcm->tex_index != 0 && gcm->texture[0].data)
       {
-         settings_t *settings = config_get_ptr();
-         gcm->crt_filter_mode = settings ? settings->uints.video_rsx_crt : 0;
+         /* Fallback to texture[0] under tight VRAM so we never draw an
+          * uninitialized black texture. */
+         rsx_wait_rsx_idle(gcm->context);
+         gcm->tex_index = 0;
+         active_tex     = &gcm->texture[0];
+         tex_ok         = rsx_load_texture_data(gcm,
+               active_tex,
+               frame, width, height, pitch, gcm->rgb32, false,
+               gcm->smooth
+               ? TEXTURE_FILTER_LINEAR
+               : TEXTURE_FILTER_NEAREST);
       }
-      rsx_set_texture(gcm, &gcm->texture[gcm->tex_index]);
-      rsx_draw_vertices(gcm);
-      draw = true;
+      if (tex_ok)
+      {
+         /* TODO/FIXME - pipeline ID being used here is RSX_SHADER_MENU,
+          * shouldn't this be RSX_SHADER_STOCK_BLEND instead? */
+         gcm->crt_tex_w = (float)width;
+         gcm->crt_tex_h = (float)height;
+         gcm->crt_out_w = vp.w;
+         gcm->crt_out_h = vp.h;
+         {
+            settings_t *settings = config_get_ptr();
+            gcm->crt_filter_mode = settings ? settings->uints.video_rsx_crt : 0;
+         }
+         rsx_set_texture(gcm, active_tex);
+         rsx_draw_vertices(gcm);
+         draw = true;
+      }
    }
 
 #ifdef HAVE_MENU
@@ -2634,8 +2790,10 @@ static bool rsx_frame(void* data, const void* frame,
    {
       /* Only update when we draw to prevent flickering when core frame duping is enabled */
       rsx_update_screen(gcm);
-      rsx_clear_surface(gcm);
    }
+#ifdef __PSL1GHT__
+   ps3_rsx_ctx_unlock();
+#endif
 
    return true;
 }
@@ -2670,11 +2828,17 @@ static void rsx_free(void* data)
          gcmResetFlipStatus();
          gcm->flip_pending = false;
       }
+#ifdef __PSL1GHT__
+      ps3_rsx_ctx_lock();
+#endif
       rsxClearSurface(gcm->context, GCM_CLEAR_Z);
       /* Do NOT issue gcmSetWaitFlip() here: rsx_update_screen() already waits
        * for the last flip, so queuing another wait without a pending flip
        * deadlocks the RSX command processor and hangs exit/webMAN quit. */
       rsx_wait_rsx_idle(gcm->context);
+#ifdef __PSL1GHT__
+      ps3_rsx_ctx_unlock();
+#endif
    }
 
 #ifdef HAVE_OVERLAY
@@ -2736,8 +2900,14 @@ static void rsx_set_texture_enable(void* data, bool state, bool full_screen)
       if (changed && gcm->context)
       {
 #if defined(HAVE_MENU_BUFFER)
-         int idx = state ? (RSX_MAX_BUFFERS + gcm->menuBuffer) : gcm->currentBuffer;
+         int idx = (state && gcm->has_menu_buffers) ? (RSX_MAX_BUFFERS + gcm->menuBuffer) : gcm->currentBuffer;
+#ifdef __PSL1GHT__
+         ps3_rsx_ctx_lock();
+#endif
          rsxSetSurface(gcm->context, &gcm->surface[idx]);
+#ifdef __PSL1GHT__
+         ps3_rsx_ctx_unlock();
+#endif
 #endif
       }
    }
@@ -2811,7 +2981,7 @@ static bool rsx_read_viewport(void *data, uint8_t *buffer, bool is_idle)
    if (!gcm || !buffer)
       return false;
 #if defined(HAVE_MENU_BUFFER)
-   if (gcm->menu_frame_enable)
+   if (gcm->menu_frame_enable && gcm->has_menu_buffers)
       shown = &gcm->menuBuffers[(gcm->menuBuffer + RSX_MAX_MENU_BUFFERS - 1)
             % RSX_MAX_MENU_BUFFERS];
    else
