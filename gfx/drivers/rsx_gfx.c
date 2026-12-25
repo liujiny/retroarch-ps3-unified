@@ -310,6 +310,11 @@ static void rsx_clear_surface(rsx_t* rsx);
 void ps3_rsx_ctx_lock(void);
 void ps3_rsx_ctx_unlock(void);
 
+#ifndef RSX_INIT_DIAG_LOG
+#define RSX_INIT_DIAG_LOG 0
+#endif
+
+#if RSX_INIT_DIAG_LOG
 static void rsx_diag_log(const char *msg)
 {
    static int diag_budget = 32;
@@ -329,6 +334,7 @@ static void rsx_diag_log(const char *msg)
    }
    close(fd);
 }
+#endif
 #endif
 
 static const float rsx_vertexes[8] = {
@@ -1421,13 +1427,15 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
    {
       /* Recover from a busy/stale flip status instead of leaving flip_pending
        * false and letting subsequent gcmSetFlip() calls fail forever. */
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
       u32 st_before = gcmGetFlipStatus();
+#endif
       int tries     = 250; /* <= 50 ms bounded wait */
       while (gcmGetFlipStatus() != 0 && --tries > 0)
          usleep(200);
       gcmResetFlipStatus();
       rc = gcmSetFlip(context, buffer);
-#ifdef __PSL1GHT__
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
       {
          char buf[160];
          snprintf(buf, sizeof(buf),
@@ -1627,7 +1635,7 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
       int vc_rc = videoConfigure(0, &vconfig, NULL, 1);
       if (vc_rc != 0)
       {
-#ifdef __PSL1GHT__
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
          char buf[128];
          snprintf(buf, sizeof(buf),
                "[RSX] videoConfigure(blocking=1) failed rc=%d\n", vc_rc);
@@ -1649,7 +1657,7 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
       }
       if (rc != 0 || state.state != 0)
       {
-#ifdef __PSL1GHT__
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
          char buf[128];
          snprintf(buf, sizeof(buf),
                "[RSX] post-config videoGetState rc=%d state=%u\n",
@@ -1924,7 +1932,7 @@ static void* rsx_init(const video_info_t* video,
    rsx->flip_pending         = (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0);
    if (!rsx->flip_pending)
       RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
-#ifdef __PSL1GHT__
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
    {
       char buf[192];
       snprintf(buf, sizeof(buf),
