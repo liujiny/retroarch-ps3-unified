@@ -41,6 +41,7 @@
 #endif
 
 #ifdef __PSL1GHT__
+#include <fcntl.h>
 #include <rsx/rsx.h>
 #include <rsx/nv40.h>
 #include <ppu-types.h>
@@ -248,7 +249,10 @@ typedef struct
 #include <defines/ps3_defines.h>
 
 #define CB_SIZE		0x100000
-#define HOST_SIZE	(32*1024*1024)
+/* PSL1GHT librsx only uses CB_SIZE (1 MiB) from host_addr for the command FIFO;
+ * core DMA engines map their own 1 MiB bounce buffers via gcmMapMainMemory.
+ * Shrinking HOST_SIZE from 32 MiB to 4 MiB reclaims 28 MiB of XDR RAM. */
+#define HOST_SIZE	(4*1024*1024)
 
 #ifdef __PSL1GHT__
 #include <rsx/rsx.h>
@@ -302,6 +306,30 @@ typedef struct
 
 static void rsx_wait_rsx_idle(gcmContextData *context);
 static void rsx_clear_surface(rsx_t* rsx);
+#ifdef __PSL1GHT__
+void ps3_rsx_ctx_lock(void);
+void ps3_rsx_ctx_unlock(void);
+
+static void rsx_diag_log(const char *msg)
+{
+   static int diag_budget = 32;
+   int fd;
+   size_t len;
+   if (!msg || diag_budget <= 0)
+      return;
+   diag_budget--;
+   fd = open("/dev_hdd0/tmp/rsx_init_diag.log",
+         O_WRONLY | O_CREAT | O_APPEND, 0666);
+   if (fd < 0)
+      return;
+   len = strlen(msg);
+   if (len > 0)
+   {
+      if (write(fd, msg, len) < 0) { }
+   }
+   close(fd);
+}
+#endif
 
 static const float rsx_vertexes[8] = {
    0, 0,
@@ -574,17 +602,24 @@ static void rsx_font_free(void *data,
          font->rsx->ctx_driver->make_current(true);
    }
 
-   rsxClearSurface(font->rsx->context, GCM_CLEAR_Z);
-   gcmSetWaitFlip(font->rsx->context);
+   if (font->rsx && font->rsx->context)
+   {
+#ifdef __PSL1GHT__
+      ps3_rsx_ctx_lock();
+#endif
+      rsxClearSurface(font->rsx->context, GCM_CLEAR_Z);
 
-   /* Drain the RSX command queue before freeing font memory.
-    * gcmSetWaitFlip only waits for the page flip, not for all
-    * draw commands to complete.  rsx_wait_rsx_idle uses a unique
-    * label serial so repeated calls wait until the GPU is idle.
-    *
-    * Previously #if 0'd out, leaking font RSX memory on every
-    * font scale change or context reset. */
-   rsx_wait_rsx_idle(font->rsx->context);
+      /* Drain the RSX command queue before freeing font memory.
+       * Do NOT queue gcmSetWaitFlip() here: without a pending flip (especially
+       * in HSYNC mode or across core/pixel-format reinits), gcmSetWaitFlip
+       * deadlocks the RSX command processor and leaves the screen permanently
+       * black while audio keeps playing. rsx_wait_rsx_idle() uses a unique
+       * backend label serial to wait until all queued GPU work finishes. */
+      rsx_wait_rsx_idle(font->rsx->context);
+#ifdef __PSL1GHT__
+      ps3_rsx_ctx_unlock();
+#endif
+   }
 
    if (font->texture.data)
       rsxFree(font->texture.data);
@@ -1381,7 +1416,28 @@ error:
 
 static int rsx_flip(gcmContextData *context, s32 buffer)
 {
-   if (gcmSetFlip(context, buffer) == 0)
+   s32 rc = gcmSetFlip(context, buffer);
+   if (rc != 0)
+   {
+      /* Recover from a busy/stale flip status instead of leaving flip_pending
+       * false and letting subsequent gcmSetFlip() calls fail forever. */
+      u32 st_before = gcmGetFlipStatus();
+      int tries     = 250; /* <= 50 ms bounded wait */
+      while (gcmGetFlipStatus() != 0 && --tries > 0)
+         usleep(200);
+      gcmResetFlipStatus();
+      rc = gcmSetFlip(context, buffer);
+#ifdef __PSL1GHT__
+      {
+         char buf[160];
+         snprintf(buf, sizeof(buf),
+               "[RSX] flip_retry buf=%d st_before=%u tries_left=%d rc2=%d\n",
+               (int)buffer, (unsigned)st_before, tries, (int)rc);
+         rsx_diag_log(buf);
+      }
+#endif
+   }
+   if (rc == 0)
    {
       rsxFlushBuffer(context);
       /* Do NOT queue gcmSetWaitFlip(context) here: stalling the RSX FIFO until
@@ -1487,9 +1543,10 @@ void ps3_rsx_drain_before_exitspawn(void)
 
 static void rsx_wait_flip(void)
 {
-  while(gcmGetFlipStatus() != 0)
-    usleep(200);  /* Sleep, to not stress the cpu. */
-  gcmResetFlipStatus();
+   int tries = 500; /* <= 100 ms bounded wait so flip sync can never hang */
+   while (gcmGetFlipStatus() != 0 && --tries > 0)
+      usleep(200);  /* Sleep, to not stress the cpu. */
+   gcmResetFlipStatus();
 }
 
 gcmContextData *ps3_rsx_ensure_context(void)
@@ -1566,11 +1623,42 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
 
    rsx_wait_rsx_idle(context);
 
-   if (videoConfigure(0, &vconfig, NULL, 0) != 0)
-      goto error;
+   {
+      int vc_rc = videoConfigure(0, &vconfig, NULL, 1);
+      if (vc_rc != 0)
+      {
+#ifdef __PSL1GHT__
+         char buf[128];
+         snprintf(buf, sizeof(buf),
+               "[RSX] videoConfigure(blocking=1) failed rc=%d\n", vc_rc);
+         rsx_diag_log(buf);
+#endif
+         goto error;
+      }
+   }
 
-   if (videoGetState(0, 0, &state) != 0)
-      goto error;
+   {
+      int tries;
+      int rc = -1;
+      for (tries = 0; tries < 200; tries++)
+      {
+         rc = videoGetState(0, 0, &state);
+         if (rc == 0 && state.state == 0)
+            break;
+         usleep(1000);
+      }
+      if (rc != 0 || state.state != 0)
+      {
+#ifdef __PSL1GHT__
+         char buf[128];
+         snprintf(buf, sizeof(buf),
+               "[RSX] post-config videoGetState rc=%d state=%u\n",
+               rc, (unsigned)state.state);
+         rsx_diag_log(buf);
+#endif
+         goto error;
+      }
+   }
 
    gcmSetFlipMode(GCM_FLIP_VSYNC); /* Wait for VSYNC to flip */
 
@@ -1836,6 +1924,23 @@ static void* rsx_init(const video_info_t* video,
    rsx->flip_pending         = (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0);
    if (!rsx->flip_pending)
       RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
+#ifdef __PSL1GHT__
+   {
+      char buf[192];
+      snprintf(buf, sizeof(buf),
+            "[RSX] init ok w=%u h=%u rgb32=%d vsync=%d buf0=%d buf1=%d menu_buf=%d flip0=%d\n",
+            (unsigned)rsx->width, (unsigned)rsx->height,
+            (int)video->rgb32, (int)video->vsync,
+            rsx->buffers[0].ptr ? 1 : 0, rsx->buffers[1].ptr ? 1 : 0,
+#if defined(HAVE_MENU_BUFFER)
+            (int)rsx->has_menu_buffers,
+#else
+            0,
+#endif
+            (int)rsx->flip_pending);
+      rsx_diag_log(buf);
+   }
+#endif
 
    /* Explicitly bind initial render target surface[0] and clean raster state
     * so Frame 1 draws to a valid surface even across exitspawn transitions. */
@@ -2759,8 +2864,10 @@ static bool rsx_frame(void* data, const void* frame,
           * this be RSX_SHADER_MENU instead? */
          rsx_set_menu_texture(gcm, &gcm->menu_texture);
          rsx_draw_menu_vertices(gcm);
-         draw = true;
       }
+      /* XMB/Ozone renders via hardware quads without menu_texture.data;
+       * always flip while the menu is alive so the UI stays visible. */
+      draw = true;
    };
 
    if (statistics_show)
