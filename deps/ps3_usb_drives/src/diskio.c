@@ -40,6 +40,8 @@ DSTATUS disk_initialize(BYTE pdrv)
    device_info_t info;
    if (pdrv >= 8)
       return STA_NOINIT;
+   memset(&info, 0, sizeof(info));
+   info.unknown03     = 0x12345678;
    info.sector_size   = 0;
    info.total_sectors = 0;
    if (     sys_storage_get_device_info(usb_device[pdrv], &info) != 0

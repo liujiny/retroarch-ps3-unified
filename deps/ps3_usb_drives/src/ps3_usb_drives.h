@@ -33,10 +33,18 @@ struct ps3_usb_drive
    int port;        /* USB port, 0 to 7 */
 };
 
+/* Installs newlib file hooks without scanning or mounting any drives
+ * (zero XDR cache cost until a drive is scanned or an /ntfs /exfat path
+ * is accessed on demand). */
+void ps3_usb_drives_init(void);
+
 /* Mounts the drives plugged in since the last call and drops the ones
  * pulled out. The first call also takes over newlib's file calls. Takes a
  * few milliseconds when nothing changed. */
 void ps3_usb_drives_scan(void);
+
+/* Clears failed-probe cache on unmounted ports and rescans all USB ports. */
+void ps3_usb_drives_rescan(void);
 
 /* Unmounts every drive. Files still open on them read as errors. */
 void ps3_usb_drives_unmount(void);

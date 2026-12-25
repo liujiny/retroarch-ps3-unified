@@ -303,11 +303,13 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
 #endif
 #ifdef HAVE_PS3_USB_DRIVES
    {
-      /* If launching a ROM directly from internal HDD / FAT32 USB, skip
-       * mounting NTFS/exFAT at boot to preserve XDR headroom for CV1000
-       * (e.g. ddpdfk 16 MiB RAM + 128 EPIC12 slabs). Opening Load Content
-       * in the menu rescans and mounts NTFS/exFAT drives on demand. */
+      /* Install logger & newlib hooks unconditionally (0 B XDR) so any
+       * subsequent /ntfs or /exfat access mounts transparently on demand,
+       * while still skipping boot mount when launching internal/FAT32 ROMs
+       * to preserve XDR headroom for CV1000 / PGM2. */
       bool skip_boot_usb_mount = false;
+      ps3_usb_drives_log = ps3_usb_drives_say;
+      ps3_usb_drives_init();
       if (params && argc && *argc > 1 && argv && argv[1] && *argv[1]
 #ifdef HAVE_NETWORKING
             && !string_is_equal(argv[1], "-H") && !string_is_equal(argv[1], "-C")
@@ -324,7 +326,6 @@ static void frontend_ps3_get_env(int *argc, char *argv[],
       }
       else
          RARCH_LOG("[USB] Skipping NTFS/exFAT boot mount for internal/FAT32 launch to preserve XDR.\n");
-      ps3_usb_drives_log = ps3_usb_drives_say;
    }
 #endif
 #ifdef HAVE_MULTIMAN
@@ -765,10 +766,10 @@ static int frontend_ps3_parse_drive_list(void *data, bool load_content)
          FILE_TYPE_DIRECTORY, 0, 0, NULL);
 #ifdef HAVE_PS3_USB_DRIVES
    {
-      /* NTFS and exFAT USB drives, rescanning for drives plugged in later */
+      /* NTFS and exFAT USB drives, rescanning unmounted ports on demand */
       struct ps3_usb_drive drives[PS3_USB_DRIVES_MAX];
       size_t i, n;
-      ps3_usb_drives_scan();
+      ps3_usb_drives_rescan();
       n = ps3_usb_drives_list(drives, PS3_USB_DRIVES_MAX);
       for (i = 0; i < n; i++)
          menu_entries_append(list,
