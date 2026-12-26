@@ -1422,7 +1422,12 @@ error:
 
 static int rsx_flip(gcmContextData *context, s32 buffer)
 {
-   s32 rc = gcmSetFlip(context, buffer);
+   s32 rc;
+   /* Arm flip status right before queueing gcmSetFlip() so gcmGetFlipStatus()
+    * stays 0 whenever no flip is in flight (prevents stale fst=1 across
+    * rsx_free() / exitspawn handoffs). */
+   gcmResetFlipStatus();
+   rc = gcmSetFlip(context, buffer);
    if (rc != 0)
    {
       /* Recover from a busy/stale flip status instead of leaving flip_pending
@@ -1524,7 +1529,6 @@ void ps3_rsx_drain_before_exitspawn(void)
       int tries = 500; /* <= 100 ms bounded flip drain */
       while (gcmGetFlipStatus() != 0 && --tries > 0)
          usleep(200);
-      gcmResetFlipStatus();
    }
    {
       volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
@@ -1534,6 +1538,9 @@ void ps3_rsx_drain_before_exitspawn(void)
 #ifdef __PSL1GHT__
          ps3_rsx_ctx_lock();
 #endif
+         /* Restore VSYNC flip mode and finish all RSX work before exitspawn
+          * hands the display controller to the next SELF process. */
+         gcmSetFlipMode(GCM_FLIP_VSYNC);
          if (!rsx_idle_serial)
             *label = 0;
          if (!++rsx_idle_serial)
@@ -1542,6 +1549,7 @@ void ps3_rsx_drain_before_exitspawn(void)
          rsxFlushBuffer(ps3_rsx_saved_context);
          while (*label != rsx_idle_serial && --tries > 0)
             usleep(30);
+         rsxFinish(ps3_rsx_saved_context, rsx_idle_serial);
 #ifdef __PSL1GHT__
          ps3_rsx_ctx_unlock();
 #endif
@@ -1554,7 +1562,6 @@ static void rsx_wait_flip(void)
    int tries = 500; /* <= 100 ms bounded wait so flip sync can never hang */
    while (gcmGetFlipStatus() != 0 && --tries > 0)
       usleep(200);  /* Sleep, to not stress the cpu. */
-   gcmResetFlipStatus();
 }
 
 gcmContextData *ps3_rsx_ensure_context(void)
@@ -1680,8 +1687,6 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
    }
 
    rsxAddressToOffset(gcm->depth_buffer, &gcm->depth_offset);
-
-   gcmResetFlipStatus();
 
    return context;
 
@@ -1928,10 +1933,15 @@ static void* rsx_init(const video_info_t* video,
 
    rsx->vsync                = video->vsync;
    rsx->flip_vsync_mode      = video->vsync;
-   gcmSetFlipMode(video->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
-   rsx->flip_pending         = (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0);
-   if (!rsx->flip_pending)
+   /* Complete the initial display flip in VSYNC mode before switching to HSYNC
+    * so the display controller latches cleanly after exitspawn transitions. */
+   gcmSetFlipMode(GCM_FLIP_VSYNC);
+   if (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0)
+      rsx_wait_flip();
+   else
       RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
+   gcmSetFlipMode(video->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
+   rsx->flip_pending         = false;
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
    {
       char buf[192];
@@ -2940,7 +2950,6 @@ static void rsx_free(void* data)
          int tries = 500; /* <= 100 ms bounded CPU wait so exit never deadlocks */
          while (gcmGetFlipStatus() != 0 && --tries > 0)
             usleep(200);
-         gcmResetFlipStatus();
          gcm->flip_pending = false;
       }
 #ifdef __PSL1GHT__
