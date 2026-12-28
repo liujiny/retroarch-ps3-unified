@@ -2240,7 +2240,7 @@ static void video_driver_set_viewport_config(
       float video_aspect_ratio,
       bool video_aspect_ratio_auto)
 {
-   if (video_aspect_ratio < 0.0f)
+   if (video_aspect_ratio <= 0.0f)
    {
       if (geom->aspect_ratio > 0.0f && video_aspect_ratio_auto)
          aspectratio_lut[ASPECT_RATIO_CONFIG].value = geom->aspect_ratio;
@@ -2666,6 +2666,9 @@ void video_driver_set_aspect_ratio(void)
    unsigned  aspect_ratio_idx         = settings->uints.video_aspect_ratio_idx;
    unsigned int rotation              = retroarch_get_rotation();
 
+   if (aspect_ratio_idx >= ASPECT_RATIO_END)
+      aspect_ratio_idx = settings->uints.video_aspect_ratio_idx = ASPECT_RATIO_CORE;
+
    switch (aspect_ratio_idx)
    {
       case ASPECT_RATIO_SQUARE:
@@ -2729,7 +2732,7 @@ void video_viewport_get_scaled_aspect2(struct video_viewport *vp,
    {
       video_viewport_t *custom_vp = &settings->video_vp_custom;
 
-      if (custom_vp)
+      if (custom_vp && custom_vp->width > 0 && custom_vp->height > 0)
       {
          int padding_x     = 0;
          int padding_y     = 0;
@@ -2763,6 +2766,9 @@ void video_viewport_get_scaled_aspect2(struct video_viewport *vp,
    else
    {
       float delta;
+
+      if (desired_aspect <= 0.0f)
+         desired_aspect = device_aspect;
 
       if (fabsf(device_aspect - desired_aspect) < 0.0001f)
       {
@@ -2844,6 +2850,11 @@ static void video_viewport_get_scaled_integer(
    if (rotation % 2)
       content_height  = content_width;
 
+   if (aspect_ratio <= 0.0f)
+      aspect_ratio = (content_height > 0)
+         ? ((float)content_width / (float)content_height)
+         : ((height > 0) ? ((float)width / (float)height) : (4.0f / 3.0f));
+
    /* Account for non-square pixels.
     * This is sort of contradictory with the goal of integer scale,
     * but it is desirable in some cases.
@@ -2872,7 +2883,7 @@ static void video_viewport_get_scaled_integer(
    {
       struct video_viewport *custom_vp = &settings->video_vp_custom;
 
-      if (custom_vp)
+      if (custom_vp && custom_vp->width > 0 && custom_vp->height > 0)
       {
          x         = custom_vp->x;
          y         = custom_vp->y;
@@ -4592,7 +4603,7 @@ bool video_driver_init_internal(bool *video_is_threaded, bool verbosity_enabled)
    {
       /* Guard against aspect ratio index possibly being out of bounds */
       unsigned new_aspect_idx = settings->uints.video_aspect_ratio_idx;
-      if (new_aspect_idx > ASPECT_RATIO_END)
+      if (new_aspect_idx >= ASPECT_RATIO_END)
          new_aspect_idx       = settings->uints.video_aspect_ratio_idx = 0;
       video_st->aspect_ratio  = aspectratio_lut[new_aspect_idx].value;
    }

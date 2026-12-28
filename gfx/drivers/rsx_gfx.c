@@ -523,17 +523,24 @@ static void gfx_display_rsx_scissor_begin(void *data,
       unsigned width, unsigned height)
 {
    rsx_t *rsx = (rsx_t *)data;
+   int max_w  = (rsx && rsx->width  > 0) ? (int)rsx->width  : (int)video_width;
+   int max_h  = (rsx && rsx->height > 0) ? (int)rsx->height : (int)video_height;
+   int x0     = MAX(x, 0);
+   int y0     = MAX(y, 0);
+   int x1     = MIN(x + (int)width,  max_w);
+   int y1     = MIN(y + (int)height, max_h);
+   int sw     = (x1 > x0) ? (x1 - x0) : ((max_w > 0) ? 1 : 0);
+   int sh     = (y1 > y0) ? (y1 - y0) : ((max_h > 0) ? 1 : 0);
+   if (x1 <= x0) x0 = 0;
+   if (y1 <= y0) y0 = 0;
    /* @y counts from the top, as the surface does (the draw flips the
     * menu's bottom-up positions the same way) */
-   (void)video_width;
-   (void)video_height;
    rsx->menu_scissor_on = true;
-   rsx->menu_scissor[0] = (unsigned)MAX(x, 0);
-   rsx->menu_scissor[1] = (unsigned)MAX(y, 0);
-   rsx->menu_scissor[2] = width;
-   rsx->menu_scissor[3] = height;
-   rsxSetScissor(rsx->context, rsx->menu_scissor[0],
-         rsx->menu_scissor[1], width, height);
+   rsx->menu_scissor[0] = (unsigned)x0;
+   rsx->menu_scissor[1] = (unsigned)y0;
+   rsx->menu_scissor[2] = (unsigned)sw;
+   rsx->menu_scissor[3] = (unsigned)sh;
+   rsxSetScissor(rsx->context, (u16)x0, (u16)y0, (u16)sw, (u16)sh);
 }
 
 static void gfx_display_rsx_scissor_end(
@@ -1118,6 +1125,10 @@ static void rsx_font_render_msg(
     * sets: until then the game's may be the current one */
    vp_width  = (font->block && full_screen) ? width  : rsx->vp.width;
    vp_height = (font->block && full_screen) ? height : rsx->vp.height;
+   if (vp_width == 0)
+      vp_width  = width  ? width  : (rsx->width  ? rsx->width  : 1);
+   if (vp_height == 0)
+      vp_height = height ? height : (rsx->height ? rsx->height : 1);
 
    if (     (msg && *msg)
          && font->font_data
@@ -1320,42 +1331,107 @@ static void rsx_set_projection(rsx_t *rsx,
    matrix_4x4_multiply(rsx->mvp, rot, rsx->mvp_no_rot);
 }
 
+/* Clamp RSX hardware viewport & scissor strictly inside [0, width] x [0, height]
+ * using signed arithmetic (avoiding unsigned underflow when vp.height > rsx->height
+ * or vp.x/vp.y < 0, e.g. Custom/Overscan aspect ratios on 720p/480p) while keeping
+ * unclipped float scale/offset for accurate cropping. Caller must hold RSX lock. */
+static void rsx_apply_clamped_viewport(rsx_t *rsx,
+      float vx, float vy, float vw, float vh,
+      bool update_clip, bool set_scissor, rsx_viewport_t *out_vp)
+{
+   int max_w = (int)rsx->width;
+   int max_h = (int)rsx->height;
+   int cx0, cy0, cx1, cy1;
+   u16 hw_x, hw_y, hw_w, hw_h;
+   rsx_viewport_t vp;
+
+   if (max_w <= 0 || max_h <= 0)
+      return;
+
+   if (     !(vw >= 1.0f && vw <= 16384.0f)
+         || !(vh >= 1.0f && vh <= 16384.0f)
+         || !(vx >= -16384.0f && vx <= 16384.0f)
+         || !(vy >= -16384.0f && vy <= 16384.0f))
+   {
+      vx = 0.0f;
+      vy = 0.0f;
+      vw = (float)max_w;
+      vh = (float)max_h;
+   }
+
+   vp.min       = 0.0f;
+   vp.max       = 1.0f;
+   vp.x         = vx;
+   vp.y         = vy;
+   vp.w         = vw;
+   vp.h         = vh;
+   vp.scale[0]  = vw *  0.5f;
+   vp.scale[1]  = vh * -0.5f;
+   vp.scale[2]  = (vp.max - vp.min) * 0.5f;
+   vp.scale[3]  = 0.0f;
+   vp.offset[0] = vx + vw * 0.5f;
+   vp.offset[1] = vy + vh * 0.5f;
+   vp.offset[2] = (vp.max + vp.min) * 0.5f;
+   vp.offset[3] = 0.0f;
+
+   cx0 = (int)floorf(vx);
+   cy0 = (int)floorf(vy);
+   cx1 = (int)ceilf(vx + vw);
+   cy1 = (int)ceilf(vy + vh);
+   if (cx0 < 0)     cx0 = 0;
+   if (cy0 < 0)     cy0 = 0;
+   if (cx1 > max_w) cx1 = max_w;
+   if (cy1 > max_h) cy1 = max_h;
+   if (cx1 <= cx0 || cy1 <= cy0)
+   {
+      cx0 = 0;
+      cy0 = 0;
+      cx1 = 1;
+      cy1 = 1;
+   }
+
+   hw_x = (u16)cx0;
+   hw_y = (u16)cy0;
+   hw_w = (u16)(cx1 - cx0);
+   hw_h = (u16)(cy1 - cy0);
+
+   rsxSetViewport(rsx->context, hw_x, hw_y, hw_w, hw_h,
+         vp.min, vp.max, vp.scale, vp.offset);
+   if (update_clip)
+   {
+      int i;
+      for (i = 0; i < 8; i++)
+         rsxSetViewportClip(rsx->context, i, rsx->width, rsx->height);
+   }
+   if (set_scissor)
+      rsxSetScissor(rsx->context, hw_x, hw_y, hw_w, hw_h);
+
+   if (out_vp)
+      *out_vp = vp;
+}
+
 static void rsx_set_viewport(void *data, unsigned vp_width, unsigned vp_height,
       bool force_full, bool allow_rotate)
 {
-   int i;
-   rsx_viewport_t vp;
    struct video_ortho ortho  = {0, 1, 0, 1, -1, 1};
    rsx_t *rsx                = (rsx_t*)data;
+   float vx, vy, vw, vh;
 
    rsx->vp.full_width         = vp_width;
    rsx->vp.full_height        = vp_height;
    video_driver_update_viewport(&rsx->vp, force_full, rsx->keep_aspect, true);
 
-   vp.min                     = 0.0f;
-   vp.max                     = 1.0f;
-   vp.x                       = rsx->vp.x;
-   vp.y                       = rsx->height - rsx->vp.y - rsx->vp.height;
-   vp.w                       = rsx->vp.width;
-   vp.h                       = rsx->vp.height;
-   vp.scale[0]                = vp.w *  0.5f;
-   vp.scale[1]                = vp.h * -0.5f;
-   vp.scale[2]                = (vp.max - vp.min) * 0.5f;
-   vp.scale[3]                = 0.0f;
-   vp.offset[0]               = vp.x + vp.w * 0.5f;
-   vp.offset[1]               = vp.y + vp.h * 0.5f;
-   vp.offset[2]               = (vp.max + vp.min) * 0.5f;
-   vp.offset[3]               = 0.0f;
+   vx = (float)rsx->vp.x;
+   vy = (float)((int)rsx->height - rsx->vp.y - (int)rsx->vp.height);
+   vw = (float)rsx->vp.width;
+   vh = (float)rsx->vp.height;
 
 #ifdef __PSL1GHT__
    extern void ps3_rsx_ctx_lock(void);
    extern void ps3_rsx_ctx_unlock(void);
    ps3_rsx_ctx_lock();
 #endif
-   rsxSetViewport(rsx->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
-   for (i = 0; i < 8; i++)
-      rsxSetViewportClip(rsx->context, i, rsx->width, rsx->height);
-   rsxSetScissor(rsx->context, vp.x, vp.y, vp.w, vp.h);
+   rsx_apply_clamped_viewport(rsx, vx, vy, vw, vh, true, true, NULL);
 #ifdef __PSL1GHT__
    ps3_rsx_ctx_unlock();
 #endif
@@ -2781,49 +2857,27 @@ static bool rsx_frame(void* data, const void* frame,
       gcm->flip_pending = false;
    }
 
-   vp.min                           = 0.0f;
-   vp.max                           = 1.0f;
-   vp.x                             = gcm->vp.x;
-   vp.y                             = gcm->height - gcm->vp.y - gcm->vp.height;
-   vp.w                             = gcm->vp.width;
-   vp.h                             = gcm->vp.height;
-   vp.scale[0]                      = vp.w *  0.5f;
-   vp.scale[1]                      = vp.h * -0.5f;
-   vp.scale[2]                      = (vp.max - vp.min) * 0.5f;
-   vp.scale[3]                      = 0.0f;
-   vp.offset[0]                     = vp.x + vp.w * 0.5f;
-   vp.offset[1]                     = vp.y + vp.h * 0.5f;
-   vp.offset[2]                     = (vp.max + vp.min) * 0.5f;
-   vp.offset[3]                     = 0.0f;
+   {
+      float vx = (float)gcm->vp.x;
+      float vy = (float)((int)gcm->height - gcm->vp.y - (int)gcm->vp.height);
+      float vw = (float)gcm->vp.width;
+      float vh = (float)gcm->vp.height;
 #ifdef __PSL1GHT__
-   ps3_rsx_ctx_lock();
+      ps3_rsx_ctx_lock();
 #endif
-   {
+      {
 #if defined(HAVE_MENU_BUFFER)
-      int target_idx = (gcm->menu_frame_enable && gcm->has_menu_buffers)
-         ? (RSX_MAX_BUFFERS + gcm->menuBuffer)
-         : gcm->currentBuffer;
+         int target_idx = (gcm->menu_frame_enable && gcm->has_menu_buffers)
+            ? (RSX_MAX_BUFFERS + gcm->menuBuffer)
+            : gcm->currentBuffer;
 #else
-      int target_idx = gcm->currentBuffer;
+         int target_idx = gcm->currentBuffer;
 #endif
-      rsxSetSurface(gcm->context, &gcm->surface[target_idx]);
-      rsxSetScissor(gcm->context, 0, 0, gcm->width, gcm->height);
-      rsx_clear_surface(gcm);
-   }
-   rsxSetViewport(gcm->context, vp.x, vp.y, vp.w, vp.h, vp.min, vp.max, vp.scale, vp.offset);
-   if (did_resize)
-   {
-      unsigned i;
-      for (i = 0; i < 8; i++)
-         rsxSetViewportClip(gcm->context, i, gcm->width, gcm->height);
-   }
-   {
-      int sx = MAX((int)vp.x, 0);
-      int sy = MAX((int)vp.y, 0);
-      int sw = MIN((int)vp.w, (int)gcm->width  - sx);
-      int sh = MIN((int)vp.h, (int)gcm->height - sy);
-      if (sw > 0 && sh > 0)
-         rsxSetScissor(gcm->context, (u16)sx, (u16)sy, (u16)sw, (u16)sh);
+         rsxSetSurface(gcm->context, &gcm->surface[target_idx]);
+         rsxSetScissor(gcm->context, 0, 0, gcm->width, gcm->height);
+         rsx_clear_surface(gcm);
+      }
+      rsx_apply_clamped_viewport(gcm, vx, vy, vw, vh, did_resize, true, &vp);
    }
 
    if (frame && width && height)

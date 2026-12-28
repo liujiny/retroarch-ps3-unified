@@ -7119,9 +7119,12 @@ static size_t setting_get_string_representation_uint_aspect_ratio_index(
       rarch_setting_t *setting, char *s, size_t len)
 {
    if (setting)
-      return strlcpy(s,
-            aspectratio_lut[*setting->value.target.unsigned_integer].name,
-            len);
+   {
+      unsigned idx = *setting->value.target.unsigned_integer;
+      if (idx >= ASPECT_RATIO_END)
+         idx = 0;
+      return strlcpy(s, aspectratio_lut[idx].name, len);
+   }
    return 0;
 }
 
