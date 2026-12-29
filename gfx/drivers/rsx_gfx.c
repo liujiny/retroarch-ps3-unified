@@ -176,6 +176,12 @@ typedef struct
    int crt_shader_id; /* -1 = off, 0..RSX_CRT_SHADER_COUNT-1 = built-in CRT (.cgp) */
    unsigned crt_filter_mode; /* video_rsx_crt: 0=off/.cgp, 1=zfast, 2=gdv, 3=lottes, 4=easymode */
    float crt_tex_w, crt_tex_h, crt_out_w, crt_out_h;
+   bool  crt_params_valid[RSX_CRT_SHADER_COUNT];
+   float crt_cached_tex_w[RSX_CRT_SHADER_COUNT];
+   float crt_cached_tex_h[RSX_CRT_SHADER_COUNT];
+   float crt_cached_out_w[RSX_CRT_SHADER_COUNT];
+   float crt_cached_out_h[RSX_CRT_SHADER_COUNT];
+   float crt_cached_is_vert[RSX_CRT_SHADER_COUNT];
    rsxProgramAttrib *pos_index[RSX_MAX_SHADERS];
    rsxProgramAttrib *col_index[RSX_MAX_SHADERS];
    rsxProgramAttrib *uv_index[RSX_MAX_SHADERS];
@@ -224,7 +230,6 @@ typedef struct
    bool rgb32;
    bool vsync;
    bool flip_pending;
-   bool flip_vsync_mode;
    bool smooth;
    bool keep_aspect;
    bool should_resize;
@@ -1254,6 +1259,9 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
 
    texbuffer              = (u8*)texture->data;
    memcpy(texbuffer, data, needed);
+#ifdef __PSL1GHT__
+   __asm__ volatile("eieio" ::: "memory");
+#endif
 
    texture->tex.format    = (rgb32
                             ? GCM_TEXTURE_FORMAT_A8R8G8B8 :
@@ -1499,6 +1507,11 @@ error:
 static int rsx_flip(gcmContextData *context, s32 buffer)
 {
    s32 rc;
+   /* Never reset flip status or stack a second gcmSetFlip() while a prior
+    * display flip is still pending in hardware; stacking flips can trip the
+    * LV1 RSX watchdog and blank video output permanently. */
+   if (gcmGetFlipStatus() != 0)
+      return 0;
    /* Arm flip status right before queueing gcmSetFlip() so gcmGetFlipStatus()
     * stays 0 whenever no flip is in flight (prevents stale fst=1 across
     * rsx_free() / exitspawn handoffs). */
@@ -1506,16 +1519,19 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
    rc = gcmSetFlip(context, buffer);
    if (rc != 0)
    {
-      /* Recover from a busy/stale flip status instead of leaving flip_pending
-       * false and letting subsequent gcmSetFlip() calls fail forever. */
+      /* Recover from a transient busy status only after confirming hardware
+       * flip status has actually cleared. */
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
       u32 st_before = gcmGetFlipStatus();
 #endif
       int tries     = 250; /* <= 50 ms bounded wait */
       while (gcmGetFlipStatus() != 0 && --tries > 0)
          usleep(200);
-      gcmResetFlipStatus();
-      rc = gcmSetFlip(context, buffer);
+      if (gcmGetFlipStatus() == 0)
+      {
+         gcmResetFlipStatus();
+         rc = gcmSetFlip(context, buffer);
+      }
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
       {
          char buf[160];
@@ -1633,11 +1649,12 @@ void ps3_rsx_drain_before_exitspawn(void)
    }
 }
 
-static void rsx_wait_flip(void)
+static bool rsx_wait_flip(void)
 {
    int tries = 500; /* <= 100 ms bounded wait so flip sync can never hang */
    while (gcmGetFlipStatus() != 0 && --tries > 0)
       usleep(200);  /* Sleep, to not stress the cpu. */
+   return (gcmGetFlipStatus() == 0);
 }
 
 gcmContextData *ps3_rsx_ensure_context(void)
@@ -1920,6 +1937,7 @@ static void rsx_init_shader(rsx_t *rsx)
             memcpy(rsx->fp_buffer[s], rsx->fp_ucode[s], fpsize);
             rsxAddressToOffset(rsx->fp_buffer[s], &rsx->fp_offset[s]);
          }
+         rsx->crt_params_valid[s] = false;
          rsx->proj_matrix[s]      = rsxVertexProgramGetConst(rsx->vpo[s], "modelViewProj");
          rsx->pos_index[s]        = rsxVertexProgramGetAttrib(rsx->vpo[s], "position");
          rsx->col_index[s]        = rsxVertexProgramGetAttrib(rsx->vpo[s], "color");
@@ -1930,6 +1948,10 @@ static void rsx_init_shader(rsx_t *rsx)
       }
       rsx->crt_shader_id = -1;
    }
+#ifdef __PSL1GHT__
+   __asm__ volatile("eieio" ::: "memory");
+   __asm__ volatile("sync" ::: "memory");
+#endif
 }
 
 static void* rsx_init(const video_info_t* video,
@@ -2008,33 +2030,38 @@ static void* rsx_init(const video_info_t* video,
    rsx_init_vertices(rsx);
 
    rsx->vsync                = video->vsync;
-   rsx->flip_vsync_mode      = video->vsync;
-   /* Complete the initial display flip in VSYNC mode before switching to HSYNC
-    * so the display controller latches cleanly after exitspawn transitions. */
+   /* Always keep hardware flip mode locked to GCM_FLIP_VSYNC. Switching to
+    * GCM_FLIP_HSYNC on PS3 1080p HDMI triggers intermittent LV1 flip-controller
+    * timeouts (~2.6 s watchdog abort -> permanent audio-only black screen)
+    * after exitspawn / Close Content reloads. Non-blocking behavior when
+    * video_vsync is false is handled safely in rsx_frame() without HSYNC. */
    gcmSetFlipMode(GCM_FLIP_VSYNC);
-   if (rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1) != 0)
-      rsx_wait_flip();
-   else
-      RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
-   gcmSetFlipMode(video->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
-   rsx->flip_pending         = false;
-#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
    {
-      char buf[192];
-      snprintf(buf, sizeof(buf),
-            "[RSX] init ok w=%u h=%u rgb32=%d vsync=%d buf0=%d buf1=%d menu_buf=%d flip0=%d\n",
-            (unsigned)rsx->width, (unsigned)rsx->height,
-            (int)video->rgb32, (int)video->vsync,
-            rsx->buffers[0].ptr ? 1 : 0, rsx->buffers[1].ptr ? 1 : 0,
+      int flip0_ok    = rsx_flip(rsx->context, RSX_MAX_BUFFERS - 1);
+      bool flip0_done = false;
+      if (flip0_ok != 0)
+         flip0_done = rsx_wait_flip();
+      else
+         RARCH_ERR("[RSX] Initial rsx_flip(buffer=%d) returned busy/error.\n", RSX_MAX_BUFFERS - 1);
+      rsx->flip_pending         = (flip0_ok != 0 && !flip0_done) || (gcmGetFlipStatus() != 0);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      {
+         char buf[192];
+         snprintf(buf, sizeof(buf),
+               "[RSX] init ok w=%u h=%u rgb32=%d vsync=%d buf0=%d buf1=%d menu_buf=%d flip0=%d\n",
+               (unsigned)rsx->width, (unsigned)rsx->height,
+               (int)video->rgb32, (int)video->vsync,
+               rsx->buffers[0].ptr ? 1 : 0, rsx->buffers[1].ptr ? 1 : 0,
 #if defined(HAVE_MENU_BUFFER)
-            (int)rsx->has_menu_buffers,
+               (int)rsx->has_menu_buffers,
 #else
-            0,
+               0,
 #endif
-            (int)rsx->flip_pending);
-      rsx_diag_log(buf);
+               (int)rsx->flip_pending);
+         rsx_diag_log(buf);
+      }
+#endif
    }
-#endif
 
    /* Explicitly bind initial render target surface[0] and clean raster state
     * so Frame 1 draws to a valid surface even across exitspawn transitions. */
@@ -2425,6 +2452,39 @@ static void rsx_clear_surface(rsx_t* rsx)
    rsxSetZMinMaxControl(rsx->context, 0, 1, 1);
 }
 
+static void rsx_patch_fp_const_cpu(u8 *fp_buf,
+      const rsxFragmentProgram *fp,
+      const rsxProgramConst *param,
+      const float vals[4])
+{
+   u32 count = 0;
+   const u32 *offsets;
+   u32 sw[4];
+   unsigned i;
+
+   if (!fp_buf || !fp || !param)
+      return;
+   offsets = rsxFragmentProgramGetConstOffsets(fp, param, &count);
+   if (!offsets || !count)
+      return;
+
+   for (i = 0; i < 4; i++)
+   {
+      union { float f; u32 u; } cvt;
+      cvt.f = vals[i];
+      sw[i] = (cvt.u << 16) | (cvt.u >> 16);
+   }
+
+   for (i = 0; i < count; i++)
+   {
+      u32 *dst = (u32 *)(fp_buf + offsets[i]);
+      dst[0] = sw[0];
+      dst[1] = sw[1];
+      dst[2] = sw[2];
+      dst[3] = sw[3];
+   }
+}
+
 static void rsx_draw_vertices(rsx_t* rsx)
 {
    rsx_vertex_t *vertices      = NULL;
@@ -2472,6 +2532,9 @@ static void rsx_draw_vertices(rsx_t* rsx)
    vertices[3].g = 1.0f;
    vertices[3].b = 1.0f;
    vertices[3].a = 1.0f;
+#ifdef __PSL1GHT__
+   __asm__ volatile("eieio" ::: "memory");
+#endif
 
    unsigned sid = rsx_active_game_shader(rsx);
 
@@ -2491,15 +2554,38 @@ static void rsx_draw_vertices(rsx_t* rsx)
    rsxSetVertexProgramParameter(rsx->context, rsx->vpo[sid], rsx->proj_matrix[sid], (float *)&rsx->mvp);
    if (sid < RSX_CRT_SHADER_COUNT)
    {
-      float inv_w     = (rsx->crt_tex_w > 0.0f) ? (1.0f / rsx->crt_tex_w) : 0.0f;
-      float inv_h     = (rsx->crt_tex_h > 0.0f) ? (1.0f / rsx->crt_tex_h) : 0.0f;
-      float is_vert   = (rsx->rotation == 90 || rsx->rotation == 270) ? 1.0f : 0.0f;
-      float tex_sz[4] = { rsx->crt_tex_w, rsx->crt_tex_h, inv_w, inv_h };
-      float out_sz[4] = { rsx->crt_out_w, rsx->crt_out_h, is_vert, 0.0f };
-      if (rsx->crt_texture_size[sid])
-         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_texture_size[sid], tex_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
-      if (rsx->crt_output_size[sid])
-         rsxSetFragmentProgramParameter(rsx->context, rsx->fpo[sid], rsx->crt_output_size[sid], out_sz, rsx->fp_offset[sid], GCM_LOCATION_RSX);
+      float is_vert = (rsx->rotation == 90 || rsx->rotation == 270) ? 1.0f : 0.0f;
+      if (     !rsx->crt_params_valid[sid]
+            || rsx->crt_cached_tex_w[sid]   != rsx->crt_tex_w
+            || rsx->crt_cached_tex_h[sid]   != rsx->crt_tex_h
+            || rsx->crt_cached_out_w[sid]   != rsx->crt_out_w
+            || rsx->crt_cached_out_h[sid]   != rsx->crt_out_h
+            || rsx->crt_cached_is_vert[sid] != is_vert)
+      {
+         float inv_w     = (rsx->crt_tex_w > 0.0f) ? (1.0f / rsx->crt_tex_w) : 0.0f;
+         float inv_h     = (rsx->crt_tex_h > 0.0f) ? (1.0f / rsx->crt_tex_h) : 0.0f;
+         float tex_sz[4] = { rsx->crt_tex_w, rsx->crt_tex_h, inv_w, inv_h };
+         float out_sz[4] = { rsx->crt_out_w, rsx->crt_out_h, is_vert, 0.0f };
+
+         /* Drain RSX before patching VRAM fragment microcode directly from CPU,
+          * avoiding per-frame subchannel-3 rsxInlineTransfer self-modification
+          * races with in-flight 3D draws (especially sensitive under RSX OC). */
+         rsx_wait_rsx_idle(rsx->context);
+         rsx_patch_fp_const_cpu((u8 *)rsx->fp_buffer[sid], rsx->fpo[sid],
+               rsx->crt_texture_size[sid], tex_sz);
+         rsx_patch_fp_const_cpu((u8 *)rsx->fp_buffer[sid], rsx->fpo[sid],
+               rsx->crt_output_size[sid], out_sz);
+#ifdef __PSL1GHT__
+         __asm__ volatile("eieio" ::: "memory");
+         __asm__ volatile("sync" ::: "memory");
+#endif
+         rsx->crt_cached_tex_w[sid]   = rsx->crt_tex_w;
+         rsx->crt_cached_tex_h[sid]   = rsx->crt_tex_h;
+         rsx->crt_cached_out_w[sid]   = rsx->crt_out_w;
+         rsx->crt_cached_out_h[sid]   = rsx->crt_out_h;
+         rsx->crt_cached_is_vert[sid] = is_vert;
+         rsx->crt_params_valid[sid]   = true;
+      }
    }
    rsxLoadFragmentProgramLocation(rsx->context, rsx->fpo[sid], rsx->fp_offset[sid], GCM_LOCATION_RSX);
 
@@ -2780,45 +2866,65 @@ static void rsx_update_screen(rsx_t* gcm)
 {
    rsx_buffer *buffer    = NULL;
 #if defined(HAVE_MENU_BUFFER)
-   if (gcm->menu_frame_enable && gcm->has_menu_buffers)
-   {
-      buffer             = &gcm->menuBuffers[gcm->menuBuffer];
-      gcm->menuBuffer    = (gcm->menuBuffer + 1) % RSX_MAX_MENU_BUFFERS;
-      gcm->nextBuffer    = RSX_MAX_BUFFERS + gcm->menuBuffer;
-   }
-   else
+   bool use_menu_buf     = false;
 #endif
-   {
-      buffer             = &gcm->buffers[gcm->currentBuffer];
-      gcm->currentBuffer = (gcm->currentBuffer + 1) % RSX_MAX_BUFFERS;
-      gcm->nextBuffer    = gcm->currentBuffer;
-   }
 
-   if (gcm->vsync != gcm->flip_vsync_mode)
+   /* Ensure the prior display flip has truly completed before queueing another
+    * gcmSetFlip(). Never clear flip_pending or stack flips on timeout. */
+   if (gcm->flip_pending || gcmGetFlipStatus() != 0)
    {
-      gcmSetFlipMode(gcm->vsync ? GCM_FLIP_VSYNC : GCM_FLIP_HSYNC);
-      gcm->flip_vsync_mode = gcm->vsync;
-   }
-
-   /* Always complete & reset the prior flip before issuing the next gcmSetFlip,
-    * even when video_vsync is false (HSYNC mode); otherwise gcmSetFlip fails
-    * with busy status, drops frames, and lets PPU overwrite in-flight buffers. */
-   if (gcm->flip_pending)
-   {
+      if (gcmGetFlipStatus() != 0)
+      {
 #ifdef __PSL1GHT__
-      /* Release RSX context mutex during VSYNC wait so core worker DMA threads
-       * can issue short (~10 us) M2MF transfers without stalling on display flip. */
-      ps3_rsx_ctx_unlock();
+         /* Release RSX context mutex during VSYNC wait so core worker DMA threads
+          * can issue short (~10 us) M2MF transfers without stalling on display flip. */
+         ps3_rsx_ctx_unlock();
 #endif
-      rsx_wait_flip();
+         if (!rsx_wait_flip())
+         {
 #ifdef __PSL1GHT__
-      ps3_rsx_ctx_lock();
+            ps3_rsx_ctx_lock();
 #endif
+            gcm->flip_pending = true;
+            rsxFlushBuffer(gcm->context);
+#ifdef HAVE_SYSUTILS
+            cellSysutilCheckCallback();
+#endif
+            return;
+         }
+#ifdef __PSL1GHT__
+         ps3_rsx_ctx_lock();
+#endif
+      }
       gcm->flip_pending = false;
    }
 
+#if defined(HAVE_MENU_BUFFER)
+   if (gcm->menu_frame_enable && gcm->has_menu_buffers)
+   {
+      use_menu_buf       = true;
+      buffer             = &gcm->menuBuffers[gcm->menuBuffer];
+   }
+   else
+#endif
+      buffer             = &gcm->buffers[gcm->currentBuffer];
+
    if (rsx_flip(gcm->context, buffer->id))
+   {
       gcm->flip_pending = true;
+#if defined(HAVE_MENU_BUFFER)
+      if (use_menu_buf)
+      {
+         gcm->menuBuffer    = (gcm->menuBuffer + 1) % RSX_MAX_MENU_BUFFERS;
+         gcm->nextBuffer    = RSX_MAX_BUFFERS + gcm->menuBuffer;
+      }
+      else
+#endif
+      {
+         gcm->currentBuffer = (gcm->currentBuffer + 1) % RSX_MAX_BUFFERS;
+         gcm->nextBuffer    = gcm->currentBuffer;
+      }
+   }
    else
       rsxFlushBuffer(gcm->context);
 #ifdef HAVE_SYSUTILS
@@ -2843,19 +2949,52 @@ static bool rsx_frame(void* data, const void* frame,
    bool widgets_active              = video_info->widgets_active;
 #endif
    bool draw                        = false;
+   bool did_resize;
 
-   bool did_resize = gcm->should_resize;
+   /* Complete prior flip on CPU BEFORE locking the RSX context and touching
+    * the next backbuffer, keeping the RSX FIFO free for core DMA during VSYNC.
+    * With hardware flip mode locked to GCM_FLIP_VSYNC, only skip redundant
+    * presents non-blockingly during explicit fast-forward (RUNLOOP_FLAG_FASTMOTION)
+    * so normal audio-paced gameplay never phase-locks into ~39 Hz frame skipping. */
+   if (gcm->flip_pending || gcmGetFlipStatus() != 0)
+   {
+      bool fastmotion = false;
+      bool skip_busy  = false;
+      {
+         runloop_state_t *runloop_st = runloop_state_get_ptr();
+         if (runloop_st && (runloop_st->flags & RUNLOOP_FLAG_FASTMOTION))
+            fastmotion = true;
+      }
+      skip_busy = fastmotion && !gcm->menu_frame_enable
+#ifdef HAVE_MENU
+            && !menu_is_alive
+#endif
+            ;
+      if (gcmGetFlipStatus() == 0)
+         gcm->flip_pending = false;
+      else if (skip_busy)
+      {
+#ifdef HAVE_SYSUTILS
+         cellSysutilCheckCallback();
+#endif
+         return true;
+      }
+      else if (rsx_wait_flip())
+         gcm->flip_pending = false;
+      else
+      {
+         gcm->flip_pending = true;
+#ifdef HAVE_SYSUTILS
+         cellSysutilCheckCallback();
+#endif
+         return true;
+      }
+   }
+
+   did_resize = gcm->should_resize;
 
    if (did_resize)
       rsx_update_viewport(gcm);
-
-   /* Complete prior flip on CPU BEFORE locking the RSX context and touching
-    * the next backbuffer, keeping the RSX FIFO free for core DMA during VSYNC. */
-   if (gcm->flip_pending)
-   {
-      rsx_wait_flip();
-      gcm->flip_pending = false;
-   }
 
    {
       float vx = (float)gcm->vp.x;
@@ -2999,11 +3138,9 @@ static void rsx_free(void* data)
 
    if (gcm->context)
    {
-      if (gcm->flip_pending)
+      if (gcm->flip_pending || gcmGetFlipStatus() != 0)
       {
-         int tries = 500; /* <= 100 ms bounded CPU wait so exit never deadlocks */
-         while (gcmGetFlipStatus() != 0 && --tries > 0)
-            usleep(200);
+         rsx_wait_flip();
          gcm->flip_pending = false;
       }
 #ifdef __PSL1GHT__
