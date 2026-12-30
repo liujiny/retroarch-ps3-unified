@@ -117,6 +117,7 @@ typedef struct ps3_input
    u8 video_frame[640*480*4];
 #endif
    int connected[PS3_MAX_KB_PORT_NUM];
+   uint8_t kb_any_connected;
 } ps3_input_t;
 
 static int mod_table[] = {
@@ -488,82 +489,93 @@ static void ps3_input_poll(void *data)
    gemInfo gem_info;
 #endif
    ps3_input_t *ps3 = (ps3_input_t*)data;
+   uint8_t any_kb   = 0;
 
    ioKbGetInfo(&ps3->kbinfo);
 
    for (i = 0; i < PS3_MAX_KB_PORT_NUM; i++)
    {
-      if (ps3->kbinfo.status[i] && !ps3->connected[i])
-         ps3_connect_keyboard(ps3, i);
-   }
-
-   memcpy(last_kbdata, ps3->kbdata, sizeof(last_kbdata));
-   for (i = 0; i < PS3_MAX_KB_PORT_NUM; i++)
-   {
       if (ps3->kbinfo.status[i])
-         ioKbRead(i, &ps3->kbdata[i]);
+      {
+         any_kb = 1;
+         if (!ps3->connected[i])
+            ps3_connect_keyboard(ps3, i);
+      }
    }
 
-   for (i = 0; i < PS3_MAX_KB_PORT_NUM; i++)
+   if (any_kb || ps3->kb_any_connected)
    {
-      /* Set keyboard modifier based on shift,ctrl and alt state */
-      uint16_t mod          = 0;
-
-      if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_alt 
-            || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_alt)
-         mod |= RETROKMOD_ALT;
-      if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_ctrl 
-            || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_ctrl)
-         mod |= RETROKMOD_CTRL;
-      if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_shift
-            || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_shift)
-         mod |= RETROKMOD_SHIFT;
-
-      /* TODO/FIXME: Windows keys.  */
-
-      for (j = 0; j < last_kbdata[i].nb_keycode; j++)
+      memcpy(last_kbdata, ps3->kbdata, sizeof(last_kbdata));
+      for (i = 0; i < PS3_MAX_KB_PORT_NUM; i++)
       {
-         unsigned k;
-         int code            = last_kbdata[i].keycode[j];
-         int newly_depressed = 1;
+         if (ps3->kbinfo.status[i])
+            ioKbRead(i, &ps3->kbdata[i]);
+         else
+            ps3->kbdata[i].nb_keycode = 0;
+      }
 
-         for (k = 0; k < ps3->kbdata[i].nb_keycode; k++)
+      for (i = 0; i < PS3_MAX_KB_PORT_NUM; i++)
+      {
+         /* Set keyboard modifier based on shift,ctrl and alt state */
+         uint16_t mod          = 0;
+
+         if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_alt 
+               || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_alt)
+            mod |= RETROKMOD_ALT;
+         if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_ctrl 
+               || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_ctrl)
+            mod |= RETROKMOD_CTRL;
+         if (     ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.l_shift
+               || ps3->kbdata[i].mkey._KbMkeyU._KbMkeyS.r_shift)
+            mod |= RETROKMOD_SHIFT;
+
+         /* TODO/FIXME: Windows keys.  */
+
+         for (j = 0; j < last_kbdata[i].nb_keycode; j++)
          {
-            if (ps3->kbdata[i].keycode[k] == code)
+            unsigned k;
+            int code            = last_kbdata[i].keycode[j];
+            int newly_depressed = 1;
+
+            for (k = 0; k < ps3->kbdata[i].nb_keycode; k++)
             {
-               newly_depressed = 0;
-               break;
+               if (ps3->kbdata[i].keycode[k] == code)
+               {
+                  newly_depressed = 0;
+                  break;
+               }
+            }
+
+            if (newly_depressed)
+            {
+               unsigned keyboardcode = input_keymaps_translate_keysym_to_rk(code);
+               input_keyboard_event(false, keyboardcode, keyboardcode, mod, RETRO_DEVICE_KEYBOARD);
             }
          }
 
-         if (newly_depressed)
+         for (j = 0; j < ps3->kbdata[i].nb_keycode; j++)
          {
-            unsigned keyboardcode = input_keymaps_translate_keysym_to_rk(code);
-            input_keyboard_event(false, keyboardcode, keyboardcode, mod, RETRO_DEVICE_KEYBOARD);
-         }
-      }
+            unsigned k;
+            int code          = ps3->kbdata[i].keycode[j];
+            int newly_pressed = 1;
 
-      for (j = 0; j < ps3->kbdata[i].nb_keycode; j++)
-      {
-         unsigned k;
-         int code          = ps3->kbdata[i].keycode[j];
-         int newly_pressed = 1;
-
-         for (k = 0; k < last_kbdata[i].nb_keycode; k++)
-         {
-            if (last_kbdata[i].keycode[k] == code)
+            for (k = 0; k < last_kbdata[i].nb_keycode; k++)
             {
-               newly_pressed = 0;
-               break;
+               if (last_kbdata[i].keycode[k] == code)
+               {
+                  newly_pressed = 0;
+                  break;
+               }
+            }
+
+            if (newly_pressed)
+            {
+               unsigned keyboardcode = input_keymaps_translate_keysym_to_rk(code);
+               input_keyboard_event(true, keyboardcode, keyboardcode, mod, RETRO_DEVICE_KEYBOARD);
             }
          }
-
-         if (newly_pressed)
-         {
-            unsigned keyboardcode = input_keymaps_translate_keysym_to_rk(code);
-            input_keyboard_event(true, keyboardcode, keyboardcode, mod, RETRO_DEVICE_KEYBOARD);
-         }
       }
+      ps3->kb_any_connected = any_kb;
    }
 
 #ifdef HAVE_MOUSE
@@ -586,7 +598,7 @@ static bool ps3_keyboard_port_input_pressed(
    int code;
    unsigned i, j;
 
-   if (id >= RETROK_LAST || id == 0)
+   if (!ps3->kb_any_connected || id >= RETROK_LAST || id == 0)
       return false;
 
    for (i = 0; i < 8; i++)
@@ -800,6 +812,8 @@ static int16_t ps3_input_state(
       switch (device)
       {
          case RETRO_DEVICE_JOYPAD:
+            if (!ps3->kb_any_connected)
+               return 0;
             if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
             {
                int i;
@@ -828,6 +842,8 @@ static int16_t ps3_input_state(
          case RETRO_DEVICE_ANALOG:
             break;
          case RETRO_DEVICE_KEYBOARD:
+            if (!ps3->kb_any_connected)
+               return 0;
             return ps3_keyboard_port_input_pressed(ps3, id);
 #ifdef HAVE_MOUSE
          case RETRO_DEVICE_MOUSE:
