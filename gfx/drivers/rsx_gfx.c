@@ -320,23 +320,48 @@ void ps3_rsx_ctx_unlock(void);
 #endif
 
 #if RSX_INIT_DIAG_LOG
+#include <sys/stat.h>
+#include <sys/systime.h>
+static int rsx_diag_budget       = 128;
+static int rsx_diag_trans_budget = 24;
+static int rsx_diag_err_budget   = 16;
+static int rsx_diag_wf_tries     = -1;
+static int rsx_diag_flip_ok      = -1;
+static int rsx_diag_flip_buf     = -1;
+static unsigned rsx_diag_fnum    = 0;
+static unsigned rsx_diag_skip_cnt = 0;
+static unsigned rsx_diag_crt_patch_cnt = 0;
+static int rsx_diag_prev_menu    = -1;
+static int rsx_diag_prev_sid     = -1;
+
+static void rsx_diag_rotate_if_needed(void)
+{
+   struct stat st;
+   if (stat("/dev_hdd0/tmp/rsx_init_diag.log", &st) == 0 && st.st_size >= 65536)
+   {
+      unlink("/dev_hdd0/tmp/rsx_init_diag.prev.log");
+      rename("/dev_hdd0/tmp/rsx_init_diag.log", "/dev_hdd0/tmp/rsx_init_diag.prev.log");
+   }
+}
+
 static void rsx_diag_log(const char *msg)
 {
-   static int diag_budget = 32;
-   int fd;
-   size_t len;
-   if (!msg || diag_budget <= 0)
+   char line[320];
+   int fd, n;
+   if (!msg || rsx_diag_budget <= 0)
       return;
-   diag_budget--;
+   rsx_diag_budget--;
+   n = snprintf(line, sizeof(line), "[%llu] %s",
+         (unsigned long long)((uint64_t)sysGetSystemTime() / 1000ULL), msg);
+   if (n <= 0)
+      return;
+   if (n >= (int)sizeof(line))
+      n = (int)sizeof(line) - 1;
    fd = open("/dev_hdd0/tmp/rsx_init_diag.log",
          O_WRONLY | O_CREAT | O_APPEND, 0666);
    if (fd < 0)
       return;
-   len = strlen(msg);
-   if (len > 0)
-   {
-      if (write(fd, msg, len) < 0) { }
-   }
+   if (write(fd, line, (size_t)n) < 0) { }
    close(fd);
 }
 #endif
@@ -1251,6 +1276,17 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
       if (!texture->data)
       {
          RARCH_ERR("[RSX] rsx_load_texture_data: rsxMemalign(%u) failed.\n", alloc_bytes);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         if (rsx_diag_err_budget > 0)
+         {
+            char buf[160];
+            rsx_diag_err_budget--;
+            snprintf(buf, sizeof(buf),
+                  "[RSX] tex_alloc_fail bytes=%u wh=%ux%u menu=%d\n",
+                  (unsigned)alloc_bytes, width, height, (int)menu);
+            rsx_diag_log(buf);
+         }
+#endif
          return false;
       }
       texture->alloc_size = alloc_bytes;
@@ -1482,14 +1518,16 @@ static int rsx_make_buffer(rsx_buffer *buffer, u16 width, u16 height, int id)
    int depth         = sizeof(u32);
    int pitch         = depth * width;
    int size          = depth * width * height;
+   s32 rc_off        = 0;
+   s32 rc_disp       = 0;
    if (!(buffer->ptr = (uint32_t*)rsxMemalign (64, size)))
       goto error;
 
-   if (rsxAddressToOffset(buffer->ptr, &buffer->offset) != 0)
+   if ((rc_off = rsxAddressToOffset(buffer->ptr, &buffer->offset)) != 0)
       goto error;
 
    /* Register the display buffer with the RSX */
-   if (gcmSetDisplayBuffer(id, buffer->offset, pitch, width, height) != 0)
+   if ((rc_disp = gcmSetDisplayBuffer(id, buffer->offset, pitch, width, height)) != 0)
       goto error;
 
    buffer->width  = width;
@@ -1499,6 +1537,18 @@ static int rsx_make_buffer(rsx_buffer *buffer, u16 width, u16 height, int id)
    return 1;
 
 error:
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+   {
+      char buf[160];
+      snprintf(buf, sizeof(buf),
+            "[RSX] make_buffer_fail id=%d wh=%ux%u ptr=%p rc_off=%d rc_disp=%d\n",
+            id, (unsigned)width, (unsigned)height, buffer->ptr, (int)rc_off, (int)rc_disp);
+      rsx_diag_log(buf);
+   }
+#else
+   (void)rc_off;
+   (void)rc_disp;
+#endif
    if (buffer->ptr)
       rsxFree (buffer->ptr);
    return 0;
@@ -1511,7 +1561,20 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
     * display flip is still pending in hardware; stacking flips can trip the
     * LV1 RSX watchdog and blank video output permanently. */
    if (gcmGetFlipStatus() != 0)
+   {
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      if (rsx_diag_err_budget > 0)
+      {
+         char buf[128];
+         rsx_diag_err_budget--;
+         snprintf(buf, sizeof(buf),
+               "[RSX] flip_skip_busy buf=%d fst=%u\n",
+               (int)buffer, (unsigned)gcmGetFlipStatus());
+         rsx_diag_log(buf);
+      }
+#endif
       return 0;
+   }
    /* Arm flip status right before queueing gcmSetFlip() so gcmGetFlipStatus()
     * stays 0 whenever no flip is in flight (prevents stale fst=1 across
     * rsx_free() / exitspawn handoffs). */
@@ -1522,6 +1585,7 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
       /* Recover from a transient busy status only after confirming hardware
        * flip status has actually cleared. */
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      s32 rc1       = rc;
       u32 st_before = gcmGetFlipStatus();
 #endif
       int tries     = 250; /* <= 50 ms bounded wait */
@@ -1533,11 +1597,13 @@ static int rsx_flip(gcmContextData *context, s32 buffer)
          rc = gcmSetFlip(context, buffer);
       }
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      if (rsx_diag_err_budget > 0)
       {
          char buf[160];
+         rsx_diag_err_budget--;
          snprintf(buf, sizeof(buf),
-               "[RSX] flip_retry buf=%d st_before=%u tries_left=%d rc2=%d\n",
-               (int)buffer, (unsigned)st_before, tries, (int)rc);
+               "[RSX] flip_retry buf=%d rc1=%d st_before=%u tries_left=%d rc2=%d fst=%u\n",
+               (int)buffer, (int)rc1, (unsigned)st_before, tries, (int)rc, (unsigned)gcmGetFlipStatus());
          rsx_diag_log(buf);
       }
 #endif
@@ -1615,18 +1681,20 @@ static void rsx_wait_rsx_idle(gcmContextData *context)
 
 void ps3_rsx_drain_before_exitspawn(void)
 {
+   int ftries = 500;
+   int ltries = 16667;
+   u32 fst_before = 0;
    if (!ps3_rsx_saved_context)
       return;
+   fst_before = gcmGetFlipStatus();
    {
-      int tries = 500; /* <= 100 ms bounded flip drain */
-      while (gcmGetFlipStatus() != 0 && --tries > 0)
+      while (gcmGetFlipStatus() != 0 && --ftries > 0)
          usleep(200);
    }
    {
       volatile u32 *label = (volatile u32 *)gcmGetLabelAddress(GCM_LABEL_INDEX);
       if (label)
       {
-         int tries = 16667; /* <= 500 ms bounded GPU idle drain */
 #ifdef __PSL1GHT__
          ps3_rsx_ctx_lock();
 #endif
@@ -1639,7 +1707,7 @@ void ps3_rsx_drain_before_exitspawn(void)
             rsx_idle_serial = 1;
          rsxSetWriteBackendLabel(ps3_rsx_saved_context, GCM_LABEL_INDEX, rsx_idle_serial);
          rsxFlushBuffer(ps3_rsx_saved_context);
-         while (*label != rsx_idle_serial && --tries > 0)
+         while (*label != rsx_idle_serial && --ltries > 0)
             usleep(30);
          rsxFinish(ps3_rsx_saved_context, rsx_idle_serial);
 #ifdef __PSL1GHT__
@@ -1647,6 +1715,19 @@ void ps3_rsx_drain_before_exitspawn(void)
 #endif
       }
    }
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+   {
+      gcmControlRegister *ctrl = gcmGetControlRegister();
+      char buf[192];
+      snprintf(buf, sizeof(buf),
+            "[RSX] drain_exitspawn fst0=%u fst1=%u ftries=%d ltries=%d get=%x put=%x\n",
+            (unsigned)fst_before, (unsigned)gcmGetFlipStatus(), ftries, ltries,
+            ctrl ? (unsigned)ctrl->get : 0u, ctrl ? (unsigned)ctrl->put : 0u);
+      rsx_diag_log(buf);
+   }
+#else
+   (void)fst_before;
+#endif
 }
 
 static bool rsx_wait_flip(void)
@@ -1654,6 +1735,9 @@ static bool rsx_wait_flip(void)
    int tries = 500; /* <= 100 ms bounded wait so flip sync can never hang */
    while (gcmGetFlipStatus() != 0 && --tries > 0)
       usleep(200);  /* Sleep, to not stress the cpu. */
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+   rsx_diag_wf_tries = tries;
+#endif
    return (gcmGetFlipStatus() == 0);
 }
 
@@ -1711,6 +1795,15 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
       {
          RARCH_ERR("[RSX] videoGetState failed or busy (rc=%d state=%u).\n",
                rc, (unsigned)state.state);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                  "[RSX] pre-config videoGetState failed rc=%d state=%u\n",
+                  rc, (unsigned)state.state);
+            rsx_diag_log(buf);
+         }
+#endif
          goto error;
       }
    }
@@ -1776,6 +1869,9 @@ static gcmContextData *rsx_init_screen(rsx_t* gcm)
    {
       RARCH_ERR("[RSX] Failed to allocate depth buffer (%ux%u).\n",
             (unsigned)res.width, (unsigned)res.height);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      rsx_diag_log("[RSX] depth_buffer alloc failed\n");
+#endif
       goto error;
    }
 
@@ -2046,18 +2142,31 @@ static void* rsx_init(const video_info_t* video,
       rsx->flip_pending         = (flip0_ok != 0 && !flip0_done) || (gcmGetFlipStatus() != 0);
 #if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
       {
-         char buf[192];
+         unsigned fp_mask = 0;
+         char buf[240];
+         rsx_diag_rotate_if_needed();
+         rsx_diag_budget        = 128;
+         rsx_diag_trans_budget  = 24;
+         rsx_diag_err_budget    = 16;
+         rsx_diag_fnum          = 0;
+         rsx_diag_skip_cnt      = 0;
+         rsx_diag_crt_patch_cnt = 0;
+         rsx_diag_prev_menu     = -1;
+         rsx_diag_prev_sid      = -1;
+         for (i = 0; i < RSX_MAX_SHADERS; i++)
+            if (rsx->fp_buffer[i]) fp_mask |= (1u << i);
          snprintf(buf, sizeof(buf),
-               "[RSX] init ok w=%u h=%u rgb32=%d vsync=%d buf0=%d buf1=%d menu_buf=%d flip0=%d\n",
+               "[RSX] init ok w=%u h=%u rgb32=%d vsync=%d(hw=VSYNC) b0=%d(0x%x) b1=%d(0x%x) mb=%d fp=0x%x f0=%d wf0=%d fst=%u\n",
                (unsigned)rsx->width, (unsigned)rsx->height,
                (int)video->rgb32, (int)video->vsync,
-               rsx->buffers[0].ptr ? 1 : 0, rsx->buffers[1].ptr ? 1 : 0,
+               rsx->buffers[0].ptr ? 1 : 0, (unsigned)rsx->buffers[0].offset,
+               rsx->buffers[1].ptr ? 1 : 0, (unsigned)rsx->buffers[1].offset,
 #if defined(HAVE_MENU_BUFFER)
                (int)rsx->has_menu_buffers,
 #else
                0,
 #endif
-               (int)rsx->flip_pending);
+               fp_mask, flip0_ok, rsx_diag_wf_tries, (unsigned)gcmGetFlipStatus());
          rsx_diag_log(buf);
       }
 #endif
@@ -2585,6 +2694,9 @@ static void rsx_draw_vertices(rsx_t* rsx)
          rsx->crt_cached_out_h[sid]   = rsx->crt_out_h;
          rsx->crt_cached_is_vert[sid] = is_vert;
          rsx->crt_params_valid[sid]   = true;
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         rsx_diag_crt_patch_cnt++;
+#endif
       }
    }
    rsxLoadFragmentProgramLocation(rsx->context, rsx->fpo[sid], rsx->fp_offset[sid], GCM_LOCATION_RSX);
@@ -2909,24 +3021,31 @@ static void rsx_update_screen(rsx_t* gcm)
 #endif
       buffer             = &gcm->buffers[gcm->currentBuffer];
 
-   if (rsx_flip(gcm->context, buffer->id))
    {
-      gcm->flip_pending = true;
-#if defined(HAVE_MENU_BUFFER)
-      if (use_menu_buf)
+      int fok = rsx_flip(gcm->context, buffer->id);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      rsx_diag_flip_ok  = fok;
+      rsx_diag_flip_buf = buffer->id;
+#endif
+      if (fok)
       {
-         gcm->menuBuffer    = (gcm->menuBuffer + 1) % RSX_MAX_MENU_BUFFERS;
-         gcm->nextBuffer    = RSX_MAX_BUFFERS + gcm->menuBuffer;
+         gcm->flip_pending = true;
+#if defined(HAVE_MENU_BUFFER)
+         if (use_menu_buf)
+         {
+            gcm->menuBuffer    = (gcm->menuBuffer + 1) % RSX_MAX_MENU_BUFFERS;
+            gcm->nextBuffer    = RSX_MAX_BUFFERS + gcm->menuBuffer;
+         }
+         else
+#endif
+         {
+            gcm->currentBuffer = (gcm->currentBuffer + 1) % RSX_MAX_BUFFERS;
+            gcm->nextBuffer    = gcm->currentBuffer;
+         }
       }
       else
-#endif
-      {
-         gcm->currentBuffer = (gcm->currentBuffer + 1) % RSX_MAX_BUFFERS;
-         gcm->nextBuffer    = gcm->currentBuffer;
-      }
+         rsxFlushBuffer(gcm->context);
    }
-   else
-      rsxFlushBuffer(gcm->context);
 #ifdef HAVE_SYSUTILS
    cellSysutilCheckCallback();
 #endif
@@ -2949,6 +3068,10 @@ static bool rsx_frame(void* data, const void* frame,
    bool widgets_active              = video_info->widgets_active;
 #endif
    bool draw                        = false;
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+   int  diag_tex_ok                 = -1;
+   int  diag_sid                    = -1;
+#endif
    bool did_resize;
 
    /* Complete prior flip on CPU BEFORE locking the RSX context and touching
@@ -2971,9 +3094,17 @@ static bool rsx_frame(void* data, const void* frame,
 #endif
             ;
       if (gcmGetFlipStatus() == 0)
+      {
          gcm->flip_pending = false;
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         rsx_diag_wf_tries = 500;
+#endif
+      }
       else if (skip_busy)
       {
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         rsx_diag_skip_cnt++;
+#endif
 #ifdef HAVE_SYSUTILS
          cellSysutilCheckCallback();
 #endif
@@ -2984,6 +3115,21 @@ static bool rsx_frame(void* data, const void* frame,
       else
       {
          gcm->flip_pending = true;
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+         if (rsx_diag_err_budget > 0)
+         {
+            gcmControlRegister *ctrl = gcmGetControlRegister();
+            char buf[192];
+            rsx_diag_err_budget--;
+            snprintf(buf, sizeof(buf),
+                  "[RSX] frame_skip_busy f#%u vs=%d menu=%d fst=%u get=%x put=%x\n",
+                  rsx_diag_fnum, (int)gcm->vsync, (int)gcm->menu_frame_enable,
+                  (unsigned)gcmGetFlipStatus(),
+                  ctrl ? (unsigned)ctrl->get : 0u,
+                  ctrl ? (unsigned)ctrl->put : 0u);
+            rsx_diag_log(buf);
+         }
+#endif
 #ifdef HAVE_SYSUTILS
          cellSysutilCheckCallback();
 #endif
@@ -3061,6 +3207,10 @@ static bool rsx_frame(void* data, const void* frame,
          rsx_draw_vertices(gcm);
          draw = true;
       }
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      diag_tex_ok = tex_ok ? 1 : 0;
+      diag_sid    = (int)rsx_active_game_shader(gcm);
+#endif
    }
 
 #ifdef HAVE_MENU
@@ -3109,6 +3259,58 @@ static bool rsx_frame(void* data, const void* frame,
       /* Only update when we draw to prevent flickering when core frame duping is enabled */
       rsx_update_screen(gcm);
    }
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+   {
+      unsigned fn = ++rsx_diag_fnum;
+      int cur_menu = ((int)gcm->menu_frame_enable << 1) |
+#ifdef HAVE_MENU
+            (menu_is_alive ? 1 : 0);
+#else
+            0;
+#endif
+      bool milestone = (fn <= 3 || fn == 60);
+      bool changed   = (cur_menu != rsx_diag_prev_menu) ||
+                       (diag_sid >= 0 && diag_sid != rsx_diag_prev_sid);
+      bool anomaly   = (!draw || diag_tex_ok == 0 || rsx_diag_flip_ok == 0 || rsx_diag_wf_tries == 0);
+      if (milestone || (changed && rsx_diag_trans_budget > 0) || (anomaly && rsx_diag_err_budget > 0))
+      {
+         gcmControlRegister *ctrl = gcmGetControlRegister();
+         char buf[256];
+         if (!milestone)
+         {
+            if (anomaly && rsx_diag_err_budget > 0)
+               rsx_diag_err_budget--;
+            else if (changed && rsx_diag_trans_budget > 0)
+               rsx_diag_trans_budget--;
+         }
+         rsx_diag_prev_menu = cur_menu;
+         if (diag_sid >= 0)
+            rsx_diag_prev_sid = diag_sid;
+         snprintf(buf, sizeof(buf),
+               "[RSX] f#%u wh=%ux%u rgb32=%d vs=%d draw=%d tex=%d menu=%d/%d crt=%d sid=%d cp=%u vp=(%d,%d,%u,%u) fbuf=%d fok=%d wf=%d skip=%u fst=%u get=%x put=%x\n",
+               fn, width, height, (int)gcm->rgb32, (int)gcm->vsync,
+               (int)draw, diag_tex_ok, (int)gcm->menu_frame_enable,
+#ifdef HAVE_MENU
+               (int)menu_is_alive,
+#else
+               0,
+#endif
+               (int)gcm->crt_filter_mode, diag_sid, rsx_diag_crt_patch_cnt,
+               (int)gcm->vp.x, (int)gcm->vp.y, (unsigned)gcm->vp.width, (unsigned)gcm->vp.height,
+               rsx_diag_flip_buf, rsx_diag_flip_ok, rsx_diag_wf_tries, rsx_diag_skip_cnt,
+               (unsigned)gcmGetFlipStatus(),
+               ctrl ? (unsigned)ctrl->get : 0u,
+               ctrl ? (unsigned)ctrl->put : 0u);
+         rsx_diag_log(buf);
+      }
+      else
+      {
+         rsx_diag_prev_menu = cur_menu;
+         if (diag_sid >= 0)
+            rsx_diag_prev_sid = diag_sid;
+      }
+   }
+#endif
 #ifdef __PSL1GHT__
    ps3_rsx_ctx_unlock();
 #endif
@@ -3121,7 +3323,21 @@ static void rsx_set_nonblock_state(void* data, bool toggle,
 {
    rsx_t* gcm = (rsx_t*)data;
    if (gcm)
+   {
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      bool new_vs = !toggle;
+      if (gcm->vsync != new_vs && rsx_diag_trans_budget > 0)
+      {
+         char buf[128];
+         rsx_diag_trans_budget--;
+         snprintf(buf, sizeof(buf),
+               "[RSX] set_nonblock vsync=%d->%d f#%u fst=%u\n",
+               (int)gcm->vsync, (int)new_vs, rsx_diag_fnum, (unsigned)gcmGetFlipStatus());
+         rsx_diag_log(buf);
+      }
+#endif
       gcm->vsync = !toggle;
+   }
 }
 
 static bool rsx_alive(void* data) { return true; }
@@ -3138,6 +3354,10 @@ static void rsx_free(void* data)
 
    if (gcm->context)
    {
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      u32 fst0 = gcmGetFlipStatus();
+      int fp0  = (int)gcm->flip_pending;
+#endif
       if (gcm->flip_pending || gcmGetFlipStatus() != 0)
       {
          rsx_wait_flip();
@@ -3153,6 +3373,17 @@ static void rsx_free(void* data)
       rsx_wait_rsx_idle(gcm->context);
 #ifdef __PSL1GHT__
       ps3_rsx_ctx_unlock();
+#endif
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      {
+         gcmControlRegister *ctrl = gcmGetControlRegister();
+         char buf[160];
+         snprintf(buf, sizeof(buf),
+               "[RSX] rsx_free() fp=%d fst0=%u fst1=%u fnum=%u get=%x put=%x\n",
+               fp0, (unsigned)fst0, (unsigned)gcmGetFlipStatus(), rsx_diag_fnum,
+               ctrl ? (unsigned)ctrl->get : 0u, ctrl ? (unsigned)ctrl->put : 0u);
+         rsx_diag_log(buf);
+      }
 #endif
    }
 
@@ -3574,6 +3805,17 @@ static bool rsx_set_shader(void* data,
          id = RSX_SHADER_CRT_GDV_MINI;
       rsx->crt_shader_id = id;
       RARCH_LOG("[RSX] Active built-in CRT shader: %s (%s)\n", crt_names[id], path);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+      if (rsx_diag_trans_budget > 0)
+      {
+         char buf[160];
+         rsx_diag_trans_budget--;
+         snprintf(buf, sizeof(buf),
+               "[RSX] set_shader id=%d(%s) crt_mode=%u\n",
+               id, crt_names[id], rsx->crt_filter_mode);
+         rsx_diag_log(buf);
+      }
+#endif
       return true;
    }
    return false;
