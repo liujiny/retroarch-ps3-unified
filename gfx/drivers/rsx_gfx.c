@@ -1256,7 +1256,12 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    u8 *texbuffer;
    u32 mag_filter, min_filter;
    const u8 *data         = (u8*)frame;
-   u32 needed             = height * pitch;
+   u32 bpp                = rgb32 ? 4U : 2U;
+   u32 row_bytes          = width * bpp;
+   u32 aligned_row        = (row_bytes + 127U) & ~127U;
+   bool compact_rows      = (pitch > aligned_row) && (row_bytes > 0);
+   u32 dst_pitch          = compact_rows ? aligned_row : pitch;
+   u32 needed             = height * dst_pitch;
 
    if (!texture->data || needed > texture->alloc_size)
    {
@@ -1294,7 +1299,16 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    }
 
    texbuffer              = (u8*)texture->data;
-   memcpy(texbuffer, data, needed);
+   if (compact_rows)
+   {
+      unsigned y;
+      u8 *dst_row         = texbuffer;
+      const u8 *src_row   = data;
+      for (y = 0; y < height; y++, dst_row += dst_pitch, src_row += pitch)
+         memcpy(dst_row, src_row, row_bytes);
+   }
+   else
+      memcpy(texbuffer, data, needed);
 #ifdef __PSL1GHT__
    __asm__ volatile("eieio" ::: "memory");
 #endif
@@ -1320,7 +1334,7 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    texture->tex.height    = height;
    texture->tex.depth     = 1;
    texture->tex.location  = GCM_LOCATION_RSX;
-   texture->tex.pitch     = pitch;
+   texture->tex.pitch     = dst_pitch;
    texture->tex.offset    = texture->offset;
 
    switch (filter_type)
