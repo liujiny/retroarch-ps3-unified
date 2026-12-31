@@ -278,11 +278,12 @@ static u32  ps3_rsx_main_tex_offset = 0;
 #include <rsx/nv40.h>
 #include <ppu-types.h>
 #include <ppu-lv2.h>
+#include <sys/systime.h>
 #include <sysutil/video.h>
 #include <rsx/gcm_sys.h>
-#include <rsx/rsx.h>
 #include <io/pad.h>
 #endif
+#include "../bitmapfont.h"
 
 #define rsx_context_bind_hw_render(rsx, enable) \
    if (rsx->shared_context_use) \
@@ -328,6 +329,8 @@ static void rsx_clear_surface(rsx_t* rsx);
 #ifdef __PSL1GHT__
 void ps3_rsx_ctx_lock(void);
 void ps3_rsx_ctx_unlock(void);
+static void ps3_rsx_free_early_loading_buf(void);
+static rsx_t *ps3_rsx_active_drv = NULL;
 
 #ifndef RSX_INIT_DIAG_LOG
 #define RSX_INIT_DIAG_LOG 0
@@ -1762,6 +1765,9 @@ void ps3_rsx_drain_before_exitspawn(void)
    int ftries = 500;
    int ltries = 16667;
    u32 fst_before = 0;
+#ifdef __PSL1GHT__
+   ps3_rsx_free_early_loading_buf();
+#endif
    if (!ps3_rsx_saved_context)
       return;
    fst_before = gcmGetFlipStatus();
@@ -2010,6 +2016,11 @@ static void rsx_init_vertices(rsx_t *rsx)
 {
    rsx->vertices         = (rsx_vertex_t *)rsxMemalign(128, sizeof(rsx_vertex_t) * RSX_MAX_VERTICES); /* vertices for menu and core */
    rsx->vert_idx         = 0;
+   if (!rsx->vertices)
+   {
+      RARCH_ERR("[RSX] Failed to allocate vertices.\n");
+      return;
+   }
 
    rsx->vertices[0].x    = 0.0f;
    rsx->vertices[0].y    = 0.0f;
@@ -2143,7 +2154,13 @@ static void* rsx_init(const video_info_t* video,
 {
    int i;
    const gfx_ctx_driver_t* ctx_driver = NULL;
-   rsx_t* rsx                         = (rsx_t*)malloc(sizeof(rsx_t));
+   rsx_t* rsx                         = NULL;
+
+#ifdef __PSL1GHT__
+   ps3_rsx_free_early_loading_buf();
+#endif
+
+   rsx                                = (rsx_t*)malloc(sizeof(rsx_t));
 
    if (!rsx)
       return NULL;
@@ -2290,6 +2307,10 @@ static void* rsx_init(const video_info_t* video,
 
    if (video->font_enable)
       rsx->msg_rendering_enabled = true;
+
+#ifdef __PSL1GHT__
+   ps3_rsx_active_drv = rsx;
+#endif
 
    return rsx;
 }
@@ -3476,6 +3497,437 @@ static bool rsx_alive(void* data) { return true; }
 static bool rsx_focus(void* data) { return true; }
 static bool rsx_suppress_screensaver(void* data, bool enable) { return false; }
 
+#ifdef __PSL1GHT__
+static u32  *ps3_early_fb_ptr      = NULL;
+static u32   ps3_early_fb_offset   = 0;
+static u16   ps3_early_fb_w        = 0;
+static u16   ps3_early_fb_h        = 0;
+static bool  ps3_early_fb_ready    = false;
+static bool  ps3_early_fb_bg_drawn = false;
+static u64   ps3_prog_last_us      = 0;
+static int   ps3_prog_last_pct     = -999;
+static char  ps3_prog_last_detail[96];
+
+static void ps3_rsx_free_early_loading_buf(void)
+{
+   if (ps3_early_fb_ptr)
+   {
+      if (gcmGetFlipStatus() != 0)
+         rsx_wait_flip();
+      if (ps3_rsx_saved_context)
+         rsx_wait_rsx_idle(ps3_rsx_saved_context);
+      rsxFree(ps3_early_fb_ptr);
+      ps3_early_fb_ptr      = NULL;
+      ps3_early_fb_offset   = 0;
+      ps3_early_fb_w        = 0;
+      ps3_early_fb_h        = 0;
+      ps3_early_fb_ready    = false;
+      ps3_early_fb_bg_drawn = false;
+   }
+   ps3_prog_last_us        = 0;
+   ps3_prog_last_pct       = -999;
+   ps3_prog_last_detail[0] = '\0';
+}
+
+static void ps3_fb_fill_rect(u32 *fb, int pitch_px, int fb_w, int fb_h,
+      int x0, int y0, int w, int h, u32 color)
+{
+   int x1, y1, y, x;
+   if (!fb || w <= 0 || h <= 0)
+      return;
+   if (x0 < 0) { w += x0; x0 = 0; }
+   if (y0 < 0) { h += y0; y0 = 0; }
+   x1 = x0 + w;
+   y1 = y0 + h;
+   if (x1 > fb_w) x1 = fb_w;
+   if (y1 > fb_h) y1 = fb_h;
+   for (y = y0; y < y1; y++)
+   {
+      u32 *row = fb + y * pitch_px;
+      for (x = x0; x < x1; x++)
+         row[x] = color;
+   }
+}
+
+static void ps3_fb_draw_bmp_str_centered(u32 *fb, int pitch_px, int fb_w, int fb_h,
+      int center_x, int top_y, int scale, u32 color, const char *str)
+{
+   size_t len, idx;
+   int glyph_w, total_w, cur_x;
+   if (!fb || !str || !*str || scale < 1)
+      return;
+   len     = strlen(str);
+   glyph_w = FONT_WIDTH_STRIDE * scale;
+   total_w = (int)len * glyph_w - scale;
+   cur_x   = center_x - (total_w / 2);
+
+   for (idx = 0; idx < len; idx++)
+   {
+      unsigned char ch = (unsigned char)str[idx];
+      if (ch < 32 || ch > 126)
+         ch = ' ';
+      if (ch != ' ')
+      {
+         const unsigned char *g = &bitmap_bin[FONT_OFFSET(ch)];
+         int j, i;
+         for (j = 0; j < FONT_HEIGHT; j++)
+         {
+            int py = top_y + j * scale;
+            if (py + scale <= 0 || py >= fb_h)
+               continue;
+            for (i = 0; i < FONT_WIDTH; i++)
+            {
+               int bit_idx = i + j * FONT_WIDTH;
+               if (g[bit_idx >> 3] & (1u << (bit_idx & 7)))
+               {
+                  int px = cur_x + i * scale;
+                  ps3_fb_fill_rect(fb, pitch_px, fb_w, fb_h, px, py, scale, scale, color);
+               }
+            }
+         }
+      }
+      cur_x += glyph_w;
+   }
+}
+
+static bool ps3_rsx_ensure_early_loading_buf(gcmContextData *ctx)
+{
+   videoState state;
+   videoConfiguration vconfig;
+   videoResolution res;
+   int tries, rc = -1;
+   u32 sz;
+
+   if (ps3_early_fb_ready && ps3_early_fb_ptr)
+      return true;
+   if (!ctx)
+      return false;
+
+   for (tries = 0; tries < 100; tries++)
+   {
+      rc = videoGetState(0, 0, &state);
+      if (rc == 0 && state.state == 0)
+         break;
+      usleep(1000);
+   }
+   if (rc != 0 || state.state != 0)
+      return false;
+   if (videoGetResolution(state.displayMode.resolution, &res) != 0)
+      return false;
+
+   memset(&vconfig, 0, sizeof(vconfig));
+   vconfig.resolution = state.displayMode.resolution;
+   vconfig.format     = VIDEO_BUFFER_FORMAT_XRGB;
+   vconfig.pitch      = res.width * sizeof(u32);
+   vconfig.aspect     = state.displayMode.aspect;
+   rsx_wait_rsx_idle(ctx);
+   if (videoConfigure(0, &vconfig, NULL, 1) != 0)
+      return false;
+   for (tries = 0; tries < 100; tries++)
+   {
+      rc = videoGetState(0, 0, &state);
+      if (rc == 0 && state.state == 0)
+         break;
+      usleep(1000);
+   }
+   gcmSetFlipMode(GCM_FLIP_VSYNC);
+
+   sz = (u32)res.width * (u32)res.height * sizeof(u32);
+   ps3_early_fb_ptr = (u32 *)rsxMemalign(64, sz);
+   if (!ps3_early_fb_ptr)
+      return false;
+   if (rsxAddressToOffset(ps3_early_fb_ptr, &ps3_early_fb_offset) != 0 ||
+         gcmSetDisplayBuffer(0, ps3_early_fb_offset, res.width * sizeof(u32),
+            res.width, res.height) != 0)
+   {
+      rsxFree(ps3_early_fb_ptr);
+      ps3_early_fb_ptr    = NULL;
+      ps3_early_fb_offset = 0;
+      return false;
+   }
+   ps3_early_fb_w        = res.width;
+   ps3_early_fb_h        = res.height;
+   ps3_early_fb_ready    = true;
+   ps3_early_fb_bg_drawn = false;
+   return true;
+}
+
+static void rsx_clear_rect_color(gcmContextData *ctx,
+      int x, int y, int w, int h, int fb_w, int fb_h, u32 color)
+{
+   if (w <= 0 || h <= 0)
+      return;
+   if (x < 0) { w += x; x = 0; }
+   if (y < 0) { h += y; y = 0; }
+   if (x + w > fb_w) w = fb_w - x;
+   if (y + h > fb_h) h = fb_h - y;
+   if (w <= 0 || h <= 0)
+      return;
+   rsxSetScissor(ctx, (u16)x, (u16)y, (u16)w, (u16)h);
+   rsxSetClearColor(ctx, color);
+   rsxClearSurface(ctx,
+         GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A);
+}
+
+int ps3_rsx_is_video_initialized(void)
+{
+   return (ps3_rsx_active_drv && ps3_rsx_active_drv->context) ? 1 : 0;
+}
+
+/* Public PS3 loading progress bar helper callable by libretro cores during
+ * heavy retro_load_game() cache construction / RSX VRAM streaming.
+ * Pass percent < 0 to reset progress throttle state; any early-boot display
+ * buffer stays live until rsx_init() or exitspawn reconfigures display scanout. */
+void ps3_rsx_show_loading_progress(const char *title, const char *detail, int percent)
+{
+   u64 now_us;
+   const char *tstr;
+   const char *dstr;
+   char pct_buf[16];
+   bool detail_changed;
+   bool force_draw;
+
+   if (percent < 0)
+   {
+      ps3_prog_last_us        = 0;
+      ps3_prog_last_pct       = -999;
+      ps3_prog_last_detail[0] = '\0';
+      return;
+   }
+   if (percent > 100)
+      percent = 100;
+
+   tstr           = (title  && title[0])  ? title  : "Loading...";
+   dstr           = (detail && detail[0]) ? detail : "Preparing cache...";
+   now_us         = (u64)sysGetSystemTime();
+   detail_changed = (strncmp(dstr, ps3_prog_last_detail, sizeof(ps3_prog_last_detail) - 1) != 0);
+   force_draw     = (percent == 0 || percent == 100 || detail_changed
+         || ps3_prog_last_pct < 0);
+
+   if (!force_draw)
+   {
+      u64 elapsed = (now_us >= ps3_prog_last_us) ? (now_us - ps3_prog_last_us) : 0ULL;
+      int dpct    = percent - ps3_prog_last_pct;
+      if (dpct < 0) dpct = -dpct;
+      if (elapsed < 120000ULL || (dpct < 1 && elapsed < 500000ULL))
+         return;
+   }
+
+   ps3_prog_last_us  = now_us;
+   ps3_prog_last_pct = percent;
+   strlcpy(ps3_prog_last_detail, dstr, sizeof(ps3_prog_last_detail));
+   snprintf(pct_buf, sizeof(pct_buf), "%d%%", percent);
+
+   /* Path A: RetroArch RSX video driver is already initialized (launched from menu). */
+   if (ps3_rsx_active_drv && ps3_rsx_active_drv->context)
+   {
+      rsx_t *gcm = ps3_rsx_active_drv;
+      int fb_w   = (int)gcm->width;
+      int fb_h   = (int)gcm->height;
+      int card_w = (fb_w * 68) / 100;
+      int card_h = (fb_h * 28) / 100;
+      int card_x, card_y;
+      int bar_w, bar_h, bar_x, bar_y, fill_w;
+      int target_idx;
+      bool saved_menu_scissor;
+      bool has_osd_font;
+
+      if (card_w < 420) card_w = fb_w - 40;
+      if (card_h < 140) card_h = 140;
+      card_x = (fb_w - card_w) / 2;
+      card_y = (fb_h - card_h) / 2;
+      bar_w  = card_w - (card_w / 7);
+      bar_h  = (fb_h >= 900) ? 28 : ((fb_h >= 680) ? 22 : 16);
+      bar_x  = (fb_w - bar_w) / 2;
+      bar_y  = card_y + (card_h * 58) / 100;
+      fill_w = ((bar_w - 4) * percent) / 100;
+
+      if (gcm->flip_pending || gcmGetFlipStatus() != 0)
+      {
+         if (rsx_wait_flip())
+            gcm->flip_pending = false;
+      }
+
+      ps3_rsx_ctx_lock();
+#if defined(HAVE_MENU_BUFFER)
+      target_idx = (gcm->menu_frame_enable && gcm->has_menu_buffers)
+         ? (RSX_MAX_BUFFERS + gcm->menuBuffer)
+         : gcm->currentBuffer;
+#else
+      target_idx = gcm->currentBuffer;
+#endif
+      saved_menu_scissor   = gcm->menu_scissor_on;
+      gcm->menu_scissor_on = false;
+
+      rsxSetSurface(gcm->context, &gcm->surface[target_idx]);
+      rsxSetColorMask(gcm->context,
+            GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
+      rsxSetColorMaskMrt(gcm->context, 0);
+      rsxSetUserClipPlaneControl(gcm->context,
+            GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE,
+            GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE,
+            GCM_USER_CLIP_PLANE_DISABLE, GCM_USER_CLIP_PLANE_DISABLE);
+      rsxSetDepthTestEnable(gcm->context, GCM_FALSE);
+
+      /* Backdrop, card border, card body, bar frame, track & fill */
+      rsx_clear_rect_color(gcm->context, 0, 0, fb_w, fb_h, fb_w, fb_h, 0xFF0E131B);
+      rsx_clear_rect_color(gcm->context, card_x - 2, card_y - 2, card_w + 4, card_h + 4,
+            fb_w, fb_h, 0xFF3B4D6B);
+      rsx_clear_rect_color(gcm->context, card_x, card_y, card_w, card_h,
+            fb_w, fb_h, 0xFF1A2230);
+      rsx_clear_rect_color(gcm->context, bar_x - 2, bar_y - 2, bar_w + 4, bar_h + 4,
+            fb_w, fb_h, 0xFF475C7D);
+      rsx_clear_rect_color(gcm->context, bar_x, bar_y, bar_w, bar_h,
+            fb_w, fb_h, 0xFF0D1118);
+      if (fill_w > 0)
+         rsx_clear_rect_color(gcm->context, bar_x + 2, bar_y + 2, fill_w, bar_h - 4,
+               fb_w, fb_h, 0xFF38BDF8);
+
+      rsxSetScissor(gcm->context, 0, 0, (u16)fb_w, (u16)fb_h);
+      has_osd_font = (video_state_get_ptr()->osd_font != NULL);
+      if (has_osd_font)
+      {
+         struct font_params fp;
+         memset(&fp, 0, sizeof(fp));
+         fp.x           = 0.5f;
+         fp.full_screen = true;
+         fp.text_align  = TEXT_ALIGN_CENTER;
+         fp.drop_x      = -2;
+         fp.drop_y      = -2;
+         fp.drop_mod    = 0.3f;
+         fp.drop_alpha  = 1.0f;
+
+         /* Note: rsx_font_render_msg uses bottom-up Y (0=bottom, 1=top) */
+         fp.y     = 1.0f - ((float)(card_y + (card_h * 26) / 100) / (float)fb_h);
+         fp.scale = (fb_h >= 900) ? 1.15f : 1.0f;
+         fp.color = 0xFFFFFFFFu;
+         font_driver_render_msg(gcm, tstr, strlen(tstr), &fp, NULL);
+
+         fp.y     = 1.0f - ((float)(card_y + (card_h * 45) / 100) / (float)fb_h);
+         fp.scale = (fb_h >= 900) ? 0.95f : 0.85f;
+         fp.color = 0xD0DCEBFFu;
+         font_driver_render_msg(gcm, dstr, strlen(dstr), &fp, NULL);
+
+         fp.y     = 1.0f - ((float)(bar_y + bar_h + (card_h * 16) / 100) / (float)fb_h);
+         fp.scale = (fb_h >= 900) ? 1.05f : 0.95f;
+         fp.color = 0x7DD3FCFFu;
+         font_driver_render_msg(gcm, pct_buf, strlen(pct_buf), &fp, NULL);
+      }
+      else
+      {
+         u32 *fb_ptr = NULL;
+#if defined(HAVE_MENU_BUFFER)
+         fb_ptr = (gcm->menu_frame_enable && gcm->has_menu_buffers)
+            ? gcm->menuBuffers[gcm->menuBuffer].ptr
+            : gcm->buffers[gcm->currentBuffer].ptr;
+#else
+         fb_ptr = gcm->buffers[gcm->currentBuffer].ptr;
+#endif
+         if (fb_ptr)
+         {
+            int sc_t = (fb_w >= 1200) ? 3 : 2;
+            int sc_d = (fb_w >= 1200) ? 2 : 1;
+            rsx_wait_rsx_idle(gcm->context);
+            ps3_fb_draw_bmp_str_centered(fb_ptr, fb_w, fb_w, fb_h,
+                  fb_w / 2, card_y + (card_h * 16) / 100, sc_t, 0x00FFFFFF, tstr);
+            ps3_fb_draw_bmp_str_centered(fb_ptr, fb_w, fb_w, fb_h,
+                  fb_w / 2, card_y + (card_h * 38) / 100, sc_d, 0x00D0DCEB, dstr);
+            ps3_fb_draw_bmp_str_centered(fb_ptr, fb_w, fb_w, fb_h,
+                  fb_w / 2, bar_y + bar_h + 12, sc_d, 0x007DD3FC, pct_buf);
+            __asm__ volatile("eieio" ::: "memory");
+            __asm__ volatile("sync" ::: "memory");
+         }
+      }
+
+      gcm->menu_scissor_on    = saved_menu_scissor;
+      gcm->surface_dirty_mask = 0xffu;
+      rsx_update_screen(gcm);
+      ps3_rsx_ctx_unlock();
+      return;
+   }
+
+   /* Path B: Early boot / cross-core exitspawn (core_load_game runs before rsx_init). */
+   {
+      gcmContextData *ctx = ps3_rsx_ensure_context();
+      int fb_w, fb_h, card_w, card_h, card_x, card_y;
+      int bar_w, bar_h, bar_x, bar_y, fill_w;
+      int sc_t, sc_d;
+
+      if (!ctx || !ps3_rsx_ensure_early_loading_buf(ctx))
+      {
+#ifdef HAVE_SYSUTILS
+         cellSysutilCheckCallback();
+#endif
+         return;
+      }
+
+      fb_w   = (int)ps3_early_fb_w;
+      fb_h   = (int)ps3_early_fb_h;
+      card_w = (fb_w * 68) / 100;
+      card_h = (fb_h * 28) / 100;
+      if (card_w < 420) card_w = fb_w - 40;
+      if (card_h < 140) card_h = 140;
+      card_x = (fb_w - card_w) / 2;
+      card_y = (fb_h - card_h) / 2;
+      bar_w  = card_w - (card_w / 7);
+      bar_h  = (fb_h >= 900) ? 28 : ((fb_h >= 680) ? 22 : 16);
+      bar_x  = (fb_w - bar_w) / 2;
+      bar_y  = card_y + (card_h * 58) / 100;
+      fill_w = ((bar_w - 4) * percent) / 100;
+      sc_t   = (fb_w >= 1200) ? 3 : 2;
+      sc_d   = (fb_w >= 1200) ? 2 : 1;
+
+      if (!ps3_early_fb_bg_drawn)
+      {
+         ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h, 0, 0, fb_w, fb_h, 0x000E131B);
+         ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+               card_x - 2, card_y - 2, card_w + 4, card_h + 4, 0x003B4D6B);
+         ps3_early_fb_bg_drawn = true;
+      }
+      ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            card_x, card_y, card_w, card_h, 0x001A2230);
+      ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            bar_x - 2, bar_y - 2, bar_w + 4, bar_h + 4, 0x00475C7D);
+      ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            bar_x, bar_y, bar_w, bar_h, 0x000D1118);
+      if (fill_w > 0)
+         ps3_fb_fill_rect(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+               bar_x + 2, bar_y + 2, fill_w, bar_h - 4, 0x0038BDF8);
+
+      ps3_fb_draw_bmp_str_centered(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            fb_w / 2, card_y + (card_h * 16) / 100, sc_t, 0x00FFFFFF, tstr);
+      ps3_fb_draw_bmp_str_centered(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            fb_w / 2, card_y + (card_h * 38) / 100, sc_d, 0x00D0DCEB, dstr);
+      ps3_fb_draw_bmp_str_centered(ps3_early_fb_ptr, fb_w, fb_w, fb_h,
+            fb_w / 2, bar_y + bar_h + 12, sc_d, 0x007DD3FC, pct_buf);
+
+      __asm__ volatile("eieio" ::: "memory");
+      __asm__ volatile("sync" ::: "memory");
+
+      ps3_rsx_ctx_lock();
+      if (gcmGetFlipStatus() != 0)
+      {
+         ps3_rsx_ctx_unlock();
+         rsx_wait_flip();
+         ps3_rsx_ctx_lock();
+      }
+      if (rsx_flip(ctx, 0))
+      {
+         ps3_rsx_ctx_unlock();
+         rsx_wait_flip();
+      }
+      else
+      {
+         rsxFlushBuffer(ctx);
+         ps3_rsx_ctx_unlock();
+      }
+#ifdef HAVE_SYSUTILS
+      cellSysutilCheckCallback();
+#endif
+   }
+}
+#endif
+
 static void rsx_free(void* data)
 {
    unsigned i;
@@ -3483,6 +3935,11 @@ static void rsx_free(void* data)
 
    if (!gcm)
       return;
+
+#ifdef __PSL1GHT__
+   if (ps3_rsx_active_drv == gcm)
+      ps3_rsx_active_drv = NULL;
+#endif
 
    if (gcm->context)
    {
