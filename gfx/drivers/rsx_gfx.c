@@ -121,6 +121,7 @@ typedef struct
    u32 mag_filter;
    u32 width;
    u32 height;
+   bool in_main_pool;
 } rsx_texture_t;
 
 #ifdef HAVE_OVERLAY
@@ -256,8 +257,15 @@ typedef struct
 #define CB_SIZE		0x100000
 /* PSL1GHT librsx only uses CB_SIZE (1 MiB) from host_addr for the command FIFO;
  * core DMA engines map their own 1 MiB bounce buffers via gcmMapMainMemory.
- * Shrinking HOST_SIZE from 32 MiB to 4 MiB reclaims 28 MiB of XDR RAM. */
-#define HOST_SIZE	(4*1024*1024)
+ * Shrinking HOST_SIZE from 32 MiB to 4 MiB reclaims 28 MiB of XDR RAM, and
+ * [1 MiB, 3 MiB) inside host_addr serves as a zero-extra-XDR 2 MiB
+ * GCM_LOCATION_CELL ring pool (4 x 512 KiB) for arcade game frame textures. */
+#define HOST_SIZE                (4*1024*1024)
+#define RSX_MAIN_TEX_POOL_OFFSET (1*1024*1024)
+#define RSX_MAIN_TEX_SLOT_BYTES  (512*1024)
+
+static u8  *ps3_rsx_main_tex_base   = NULL;
+static u32  ps3_rsx_main_tex_offset = 0;
 
 #ifdef __PSL1GHT__
 #include <rsx/rsx.h>
@@ -1262,14 +1270,22 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    bool compact_rows      = (pitch > aligned_row) && (row_bytes > 0);
    u32 dst_pitch          = compact_rows ? aligned_row : pitch;
    u32 needed             = height * dst_pitch;
+   int main_slot          = -1;
+   bool want_main         = false;
 
-   if (!texture->data || needed > texture->alloc_size)
+   if (!menu && rsx
+         && texture >= &rsx->texture[0]
+         && texture <  &rsx->texture[RSX_MAX_TEXTURES])
+      main_slot = (int)(texture - &rsx->texture[0]);
+
+   want_main = (main_slot >= 0
+         && needed > 0
+         && needed <= RSX_MAIN_TEX_SLOT_BYTES
+         && ps3_rsx_main_tex_base != NULL);
+
+   if (want_main)
    {
-      /* Allocate only the actual frame footprint instead of scaling by the
-       * display height (1080p), saving several MiB of RSX local VRAM when a
-       * core (e.g. PGM2 KOV3) holds large ROM tables in VRAM. */
-      u32 alloc_bytes     = needed;
-      if (texture->data)
+      if (texture->data && !texture->in_main_pool)
       {
          if (rsx && rsx->context)
             rsx_wait_rsx_idle(rsx->context);
@@ -1277,25 +1293,57 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
          texture->data       = NULL;
          texture->alloc_size = 0;
       }
-      texture->data       = (u32*)rsxMemalign(128, alloc_bytes);
-      if (!texture->data)
+      texture->data          = (u32*)(ps3_rsx_main_tex_base
+                               + (size_t)main_slot * RSX_MAIN_TEX_SLOT_BYTES);
+      texture->offset        = ps3_rsx_main_tex_offset
+                               + (u32)main_slot * RSX_MAIN_TEX_SLOT_BYTES;
+      texture->alloc_size    = RSX_MAIN_TEX_SLOT_BYTES;
+      texture->in_main_pool  = true;
+   }
+   else
+   {
+      if (texture->in_main_pool)
       {
-         RARCH_ERR("[RSX] rsx_load_texture_data: rsxMemalign(%u) failed.\n", alloc_bytes);
-#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
-         if (rsx_diag_err_budget > 0)
-         {
-            char buf[160];
-            rsx_diag_err_budget--;
-            snprintf(buf, sizeof(buf),
-                  "[RSX] tex_alloc_fail bytes=%u wh=%ux%u menu=%d\n",
-                  (unsigned)alloc_bytes, width, height, (int)menu);
-            rsx_diag_log(buf);
-         }
-#endif
-         return false;
+         texture->data         = NULL;
+         texture->offset       = 0;
+         texture->alloc_size   = 0;
+         texture->in_main_pool = false;
       }
-      texture->alloc_size = alloc_bytes;
-      rsxAddressToOffset(texture->data, &texture->offset);
+
+      if (!texture->data || needed > texture->alloc_size)
+      {
+         /* Allocate only the actual frame footprint instead of scaling by the
+          * display height (1080p), saving several MiB of RSX local VRAM when a
+          * core (e.g. PGM2 KOV3) holds large ROM tables in VRAM. */
+         u32 alloc_bytes     = needed;
+         if (texture->data)
+         {
+            if (rsx && rsx->context)
+               rsx_wait_rsx_idle(rsx->context);
+            rsxFree(texture->data);
+            texture->data       = NULL;
+            texture->alloc_size = 0;
+         }
+         texture->data       = (u32*)rsxMemalign(128, alloc_bytes);
+         if (!texture->data)
+         {
+            RARCH_ERR("[RSX] rsx_load_texture_data: rsxMemalign(%u) failed.\n", alloc_bytes);
+#if defined(__PSL1GHT__) && RSX_INIT_DIAG_LOG
+            if (rsx_diag_err_budget > 0)
+            {
+               char buf[160];
+               rsx_diag_err_budget--;
+               snprintf(buf, sizeof(buf),
+                     "[RSX] tex_alloc_fail bytes=%u wh=%ux%u menu=%d\n",
+                     (unsigned)alloc_bytes, width, height, (int)menu);
+               rsx_diag_log(buf);
+            }
+#endif
+            return false;
+         }
+         texture->alloc_size = alloc_bytes;
+         rsxAddressToOffset(texture->data, &texture->offset);
+      }
    }
 
    texbuffer              = (u8*)texture->data;
@@ -1310,7 +1358,17 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    else
       memcpy(texbuffer, data, needed);
 #ifdef __PSL1GHT__
-   __asm__ volatile("eieio" ::: "memory");
+   if (texture->in_main_pool)
+   {
+      /* Push dirty PPU cache lines to XDR before RSX samples via FlexIO. */
+      uintptr_t p   = (uintptr_t)texbuffer & ~(uintptr_t)127u;
+      uintptr_t end = (uintptr_t)texbuffer + (uintptr_t)needed;
+      for (; p < end; p += 128u)
+         __asm__ volatile("dcbst 0, %0" :: "r"(p) : "memory");
+      __asm__ volatile("sync" ::: "memory");
+   }
+   else
+      __asm__ volatile("eieio" ::: "memory");
 #endif
 
    texture->tex.format    = (rgb32
@@ -1333,7 +1391,7 @@ static bool rsx_load_texture_data(rsx_t* rsx, rsx_texture_t *texture,
    texture->tex.width     = width;
    texture->tex.height    = height;
    texture->tex.depth     = 1;
-   texture->tex.location  = GCM_LOCATION_RSX;
+   texture->tex.location  = texture->in_main_pool ? GCM_LOCATION_CELL : GCM_LOCATION_RSX;
    texture->tex.pitch     = dst_pitch;
    texture->tex.offset    = texture->offset;
 
@@ -1777,6 +1835,16 @@ gcmContextData *ps3_rsx_ensure_context(void)
 #else
       ps3_rsx_saved_context = rsxInit(CB_SIZE, HOST_SIZE, host_addr);
 #endif
+      if (ps3_rsx_saved_context && !ps3_rsx_main_tex_base)
+      {
+         u8 *pool_ptr = (u8 *)host_addr + RSX_MAIN_TEX_POOL_OFFSET;
+         u32 pool_off = 0;
+         if (rsxAddressToOffset(pool_ptr, &pool_off) == 0)
+         {
+            ps3_rsx_main_tex_base   = pool_ptr;
+            ps3_rsx_main_tex_offset = pool_off;
+         }
+      }
    }
 
    return ps3_rsx_saved_context;
@@ -3412,7 +3480,7 @@ static void rsx_free(void* data)
 #endif
    for (i = 0; i < RSX_MAX_TEXTURES; i++)
    {
-      if (gcm->texture[i].data)
+      if (gcm->texture[i].data && !gcm->texture[i].in_main_pool)
          rsxFree(gcm->texture[i].data);
    }
    if (gcm->menu_texture.data)
