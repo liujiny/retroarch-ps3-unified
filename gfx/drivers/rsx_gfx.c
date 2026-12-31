@@ -236,6 +236,12 @@ typedef struct
    bool should_resize;
    bool msg_rendering_enabled;
    bool shared_context_use;
+   u8 surface_dirty_mask;
+   int last_clear_vp_x;
+   int last_clear_vp_y;
+   unsigned last_clear_vp_w;
+   unsigned last_clear_vp_h;
+   unsigned last_clear_rot;
 } rsx_t;
 
 #include "../font_driver.h"
@@ -2260,6 +2266,7 @@ static void* rsx_init(const video_info_t* video,
    rsxSetBlendEnable(rsx->context, GCM_FALSE);
    rsxSetDepthTestEnable(rsx->context, GCM_FALSE);
    rsx_clear_surface(rsx);
+   rsx->surface_dirty_mask = 0xffu;
 
    rsx->vp.x                 = 0;
    rsx->vp.y                 = 0;
@@ -2783,7 +2790,6 @@ static void rsx_draw_vertices(rsx_t* rsx)
    }
    rsxLoadFragmentProgramLocation(rsx->context, rsx->fpo[sid], rsx->fp_offset[sid], GCM_LOCATION_RSX);
 
-   rsxClearSurface(rsx->context, GCM_CLEAR_Z);
    rsxDrawVertexArray(rsx->context, GCM_TYPE_TRIANGLE_STRIP, 0, 4);
 }
 
@@ -3240,9 +3246,53 @@ static bool rsx_frame(void* data, const void* frame,
 #else
          int target_idx = gcm->currentBuffer;
 #endif
+         bool need_clear      = false;
+         bool force_all_dirty = false;
+         bool has_aux_draw    =
+               gcm->menu_frame_enable
+#ifdef HAVE_MENU
+            || menu_is_alive
+            || statistics_show
+#endif
+#ifdef HAVE_OVERLAY
+            || gcm->overlay_enable
+#endif
+#ifdef HAVE_GFX_WIDGETS
+            || widgets_active
+#endif
+            || (msg != NULL)
+            || (!frame || !width || !height);
+
+         if (did_resize
+               || gcm->vp.x      != gcm->last_clear_vp_x
+               || gcm->vp.y      != gcm->last_clear_vp_y
+               || gcm->vp.width  != gcm->last_clear_vp_w
+               || gcm->vp.height != gcm->last_clear_vp_h
+               || gcm->rotation  != gcm->last_clear_rot)
+         {
+            gcm->last_clear_vp_x = gcm->vp.x;
+            gcm->last_clear_vp_y = gcm->vp.y;
+            gcm->last_clear_vp_w = gcm->vp.width;
+            gcm->last_clear_vp_h = gcm->vp.height;
+            gcm->last_clear_rot  = gcm->rotation;
+            force_all_dirty      = true;
+         }
+
+         if (has_aux_draw || force_all_dirty)
+         {
+            gcm->surface_dirty_mask = 0xffu;
+            need_clear              = true;
+         }
+         else if (gcm->surface_dirty_mask & (1u << target_idx))
+         {
+            need_clear               = true;
+            gcm->surface_dirty_mask &= (u8)~(1u << target_idx);
+         }
+
          rsxSetSurface(gcm->context, &gcm->surface[target_idx]);
          rsxSetScissor(gcm->context, 0, 0, gcm->width, gcm->height);
-         rsx_clear_surface(gcm);
+         if (need_clear)
+            rsx_clear_surface(gcm);
       }
       rsx_apply_clamped_viewport(gcm, vx, vy, vw, vh, did_resize, true, &vp);
    }
@@ -3527,6 +3577,7 @@ static void rsx_set_texture_enable(void* data, bool state, bool full_screen)
       gcm->menu_frame_enable = state;
       if (changed && gcm->context)
       {
+         gcm->surface_dirty_mask = 0xffu;
 #if defined(HAVE_MENU_BUFFER)
          int idx = (state && gcm->has_menu_buffers) ? (RSX_MAX_BUFFERS + gcm->menuBuffer) : gcm->currentBuffer;
 #ifdef __PSL1GHT__
