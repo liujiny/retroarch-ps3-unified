@@ -107,6 +107,9 @@ COMPATIBILITY
 #include "../libretro-common/compat/fopen_utf8.c"
 #include "../libretro-common/memmap/memalign.c"
 #include "../libretro-common/memmap/memcpy_nt.c"
+#if defined(__PSL1GHT__) && defined(__ALTIVEC__)
+#include "../libretro-common/memmap/ps3_mem.c"
+#endif
 /* data_transfer's streaming window reserves address space through
  * memreserve()/memcommit(); those live here. */
 #include "../libretro-common/memmap/memmap.c"
