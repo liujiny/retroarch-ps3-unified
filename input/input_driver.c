@@ -5758,29 +5758,13 @@ unsigned *input_config_get_device_ptr(unsigned port)
    return NULL;
 }
 
-/* The player -> pad mapping is required to be a permutation of
- * [0, MAX_USERS):
- *
- * - Two players sharing a pad index makes a single physical device
- *   drive two libretro ports at once, so one controller presses
- *   Start for both players.
- * - reallocate_port_if_needed() in tasks/task_autodetect.c reassigns
- *   ports by transposing entries of this array. A transposition
- *   preserves the permutation property but cannot restore it, so a
- *   mapping that is already non-injective stays non-injective for
- *   every subsequent hotplug.
- * - That same function inverts the mapping through an array indexed
- *   by pad index, so an out of range entry is an out of bounds write.
- *
- * Nothing validates the mapping when it is read back from a
- * configuration file, and the menu's device index selector happily
- * lets two players point at the same pad, so the invariant has to be
- * asserted rather than assumed. */
+/* Ensure every player -> pad index is within [0, MAX_USERS) so
+ * reallocate_port_if_needed() cannot index out of bounds, while
+ * allowing intentional duplicate pad assignments (1 controller
+ * driving multiple ports / "1-control-2" multi-port sharing). */
 bool input_config_sanitize_joypad_indices(void)
 {
    unsigned i;
-   bool taken[MAX_USERS];
-   unsigned next_free   = 0;
    bool corrected       = false;
    settings_t *settings = config_get_ptr();
 
@@ -5788,35 +5772,17 @@ bool input_config_sanitize_joypad_indices(void)
       return false;
 
    for (i = 0; i < MAX_USERS; i++)
-      taken[i] = false;
-
-   for (i = 0; i < MAX_USERS; i++)
    {
       unsigned joy_idx = settings->uints.input_joypad_index[i];
 
-      if (joy_idx < MAX_USERS && !taken[joy_idx])
-      {
-         taken[joy_idx] = true;
+      if (joy_idx < MAX_USERS)
          continue;
-      }
 
-      while (next_free < MAX_USERS && taken[next_free])
-         next_free++;
-
-      /* MAX_USERS players cannot claim more than MAX_USERS distinct
-       * indices, so this is unreachable; bail out rather than write
-       * past the end of the array if it ever is reached. */
-      if (next_free >= MAX_USERS)
-         break;
-
-      RARCH_WARN("[Input] Player %u had %s pad index %u, "
+      RARCH_WARN("[Input] Player %u had out of range pad index %u, "
             "reassigning to %u.\n",
-            i + 1,
-            (joy_idx < MAX_USERS) ? "duplicate" : "out of range",
-            joy_idx, next_free);
+            i + 1, joy_idx, i);
 
-      settings->uints.input_joypad_index[i] = next_free;
-      taken[next_free]                      = true;
+      settings->uints.input_joypad_index[i] = i;
       corrected                             = true;
    }
 
@@ -8274,7 +8240,11 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
       if (menu_is_alive)
       {
          if (!all_users_control_menu)
-            break;
+         {
+            const char *dev_name = input_config_get_device_name(joypad_info.joy_idx);
+            if (dev_name && *dev_name)
+               break;
+         }
       }
 #endif /* HAVE_MENU */
    }

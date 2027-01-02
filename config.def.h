@@ -1080,7 +1080,7 @@
 #define DEFAULT_MENU_SINGLECLICK_PLAYLISTS false
 #define DEFAULT_MENU_ALLOW_TABS_BACK true
 
-#if defined(WIIU)
+#if defined(WIIU) || defined(__PS3__)
 #define DEFAULT_ALL_USERS_CONTROL_MENU true
 #else
 #define DEFAULT_ALL_USERS_CONTROL_MENU false
